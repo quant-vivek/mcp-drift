@@ -119,3 +119,54 @@ jobs:
         run: >
           mcp-understudy verify --strict --contract examples/weather.drift.json
           mcp-understudy mock examples/weather.drift.json
+
+  action:
+    name: Use the GitHub Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+      # Only for the mock that the action is pointed at. The action installs its own copy.
+      - run: uv pip install .
+      - name: Check the example against its own mock
+        id: same
+        uses: ./
+        with:
+          target: mcp-understudy mock examples/weather.drift.json
+          contract: examples/weather.drift.json
+          strict: true
+          replay: true
+      - name: Change the contract
+        shell: bash
+        run: |
+          sed 's/"type": "integer"/"type": "string"/' examples/weather.drift.json > drifted.json
+      - name: Check the example against a contract that differs
+        id: drifted
+        continue-on-error: true
+        uses: ./
+        with:
+          target: mcp-understudy mock examples/weather.drift.json
+          contract: drifted.json
+      - name: Check the results
+        shell: bash
+        env:
+          SAME: ${{ steps.same.outcome }} ${{ steps.same.outputs.drifted }}
+          SAME_REPORT: ${{ steps.same.outputs.report }}
+          DRIFTED: ${{ steps.drifted.outcome }} ${{ steps.drifted.outputs.drifted }}
+          DRIFTED_REPORT: ${{ steps.drifted.outputs.report }}
+        run: |
+          test "$SAME" = "success false"
+          test "$DRIFTED" = "failure true"
+          grep '"exitCode": 0' "$SAME_REPORT"
+          grep '"exitCode": 1' "$DRIFTED_REPORT"

@@ -12,6 +12,7 @@ import logging
 import os
 import shlex
 import shutil
+from dataclasses import asdict
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path  # noqa: TC003 - typer needs it at runtime
@@ -53,6 +54,9 @@ if TYPE_CHECKING:
     from mcp_understudy.recorder import ReplayOutcome
 
 EXIT_ERROR: Final = 2
+
+REPORT_FORMAT_VERSION: Final = 1
+"""Format of ``verify --json``. Bumped only for incompatible changes, not for new fields."""
 
 _STYLES: Final = {
     Severity.BREAKING: "bold red",
@@ -214,6 +218,9 @@ def verify(
             "They really run, side effects included.",
         ),
     ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the result as JSON instead of a table.")
+    ] = False,
     env: EnvOption = None,
     header: HeaderOption = None,
     transport: TransportOption = ClientTransport.AUTO,
@@ -236,7 +243,10 @@ def verify(
         _print_replayed(outcomes)
         report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
-    _print_report(report, failed=exit_code != 0)
+    if as_json:
+        typer.echo(_report_json(report, exit_code=exit_code))
+    else:
+        _print_report(report, failed=exit_code != 0)
     raise typer.Exit(exit_code)
 
 
@@ -364,6 +374,23 @@ def _summary(contract: Contract) -> str:
         if count or noun == "tool"
     ]
     return f"{escape_invisible(contract.server.name)} ({', '.join(parts)})"
+
+
+def _report_json(report: DriftReport, *, exit_code: int) -> str:
+    """The report as JSON in visible ASCII, which is safe to print whatever the server sent."""
+    data = {
+        "formatVersion": REPORT_FORMAT_VERSION,
+        "failed": exit_code != 0,
+        "exitCode": exit_code,
+        "counts": {severity: len(report.of(severity)) for severity in Severity},
+        "changes": [asdict(change) for change in report.changes],
+    }
+    # A server can send NaN and infinities, which are not JSON. They become strings.
+    data = json.loads(json.dumps(data), parse_constant=str)
+    text = json.dumps(data, indent=2, allow_nan=False)
+    # "##" starts a command in the logs of some CI systems, even in the middle of a line. It can
+    # only occur inside strings, where escapes are allowed.
+    return text.replace("##", "#\\u0023")
 
 
 def _print_replayed(outcomes: list[ReplayOutcome]) -> None:

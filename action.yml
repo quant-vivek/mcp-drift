@@ -1,0 +1,86 @@
+name: Verify an MCP server
+description: Fail the build when an MCP server no longer matches the contract your agent relies on.
+author: quant-vivek
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  target:
+    description: The server. A URL, or the command that starts it.
+    required: true
+  contract:
+    description: Contract file to compare with.
+    default: mcp-understudy.json
+  strict:
+    description: Set to true to fail on warnings as well as breaking changes.
+    default: "false"
+  replay:
+    description: >
+      Set to true to also repeat the recorded sample calls and compare the shape of the results.
+      The calls really run, side effects included.
+    default: "false"
+  description-threshold:
+    description: Report changed descriptions as info up to this drift score, from 0 to 1.
+    default: "0"
+  headers:
+    description: >
+      HTTP headers for a server given as a URL, one "Name: value" per line. Take credentials from
+      secrets, because GitHub shows the inputs of an action in the log and masks only secrets.
+  env:
+    description: >
+      Names of environment variables to pass on to a server started by command, separated by
+      spaces or newlines. Set their values with "env" on the step.
+  version:
+    description: >
+      Version of mcp-understudy to install from PyPI. By default, the one that belongs to this
+      version of the action is used.
+
+outputs:
+  drifted:
+    description: >
+      "true" if the server has drifted and "false" if not. Empty if they could not be compared.
+    value: ${{ steps.verify.outputs.drifted }}
+  report:
+    description: Path of the JSON report. Empty if the server could not be compared.
+    value: ${{ steps.verify.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: false
+        ignore-empty-workdir: true
+        add-problem-matchers: false
+
+    # In an environment of its own that is not put on the PATH, so that a server started by
+    # command gets the Python and the packages that the workflow has set up for it.
+    - name: Install mcp-understudy
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        venv="$(mktemp -d "$RUNNER_TEMP/mcp-understudy-XXXXXX")/venv"
+        uv venv --quiet --no-config --no-project --python 3.12 "$venv"
+        python="$venv/bin/python"
+        if [ "$RUNNER_OS" = Windows ]; then python="$venv/Scripts/python.exe"; fi
+        package="$GITHUB_ACTION_PATH"
+        if [ -n "$INPUT_VERSION" ]; then package="mcp-understudy==$INPUT_VERSION"; fi
+        uv pip install --quiet --no-config --python "$python" "$package"
+        echo "python=$python" >> "$GITHUB_OUTPUT"
+
+    - name: Verify the server
+      id: verify
+      shell: bash
+      env:
+        ACTION_PYTHON: ${{ steps.install.outputs.python }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_CONTRACT: ${{ inputs.contract }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_REPLAY: ${{ inputs.replay }}
+        INPUT_DESCRIPTION_THRESHOLD: ${{ inputs.description-threshold }}
+        INPUT_HEADERS: ${{ inputs.headers }}
+        INPUT_ENV_NAMES: ${{ inputs.env }}
+      run: '"$ACTION_PYTHON" "$GITHUB_ACTION_PATH/action/verify.py"'
