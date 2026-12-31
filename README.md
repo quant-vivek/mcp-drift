@@ -95,6 +95,15 @@ mcp-understudy mock mcp-understudy.json --transport http --port 8000
   `"mcp-understudy/synthetic": true` in its `_meta`, and the mock logs it to stderr.
 - A call with invalid arguments gets an error, as it would from a real server.
 
+A made-up response can let a test pass that should not. With `--strict`, the mock makes nothing up:
+
+```bash
+mcp-understudy mock --strict mcp-understudy.json
+```
+
+A valid call that was not recorded then gets a tool error, which names the tool and asks you to add
+the call to a [seed file](#seed-files) and record again. The mock logs it to stderr too.
+
 The repository has a contract to try this with:
 [`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-understudy/blob/main/examples/weather.drift.json).
 
@@ -290,13 +299,14 @@ asyncio.run(main())
 ```
 
 `mcp_understudy.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI app.
+Each accepts `strict=True`.
 
 ## Limits
 
 - `verify` compares what the server *declares*. It does not repeat the sample calls, so it does not
   notice a tool that behaves differently behind the same declaration.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns
-  marked placeholders for those.
+  marked placeholders for those, or an error with `--strict`.
 - The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
   a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as

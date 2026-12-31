@@ -3,6 +3,8 @@
 A call that matches a recorded sample gets the golden response. Any other valid call gets a
 synthetic response that satisfies the tool's output schema, marked with ``SYNTHETIC_KEY`` in
 its ``_meta``. Calls with invalid arguments fail as they would on a real server.
+
+In strict mode nothing is made up: whatever was not recorded gets an error instead.
 """
 
 from __future__ import annotations
@@ -61,11 +63,14 @@ class MockServer:
 
     Everything that can be prepared is built, and so checked, when the object is created. A
     contract that cannot be served fails there and not in the middle of an agent's test run.
+
+    With ``strict``, requests that have no recorded answer get an error, not a made-up answer.
     """
 
-    def __init__(self, contract: Contract) -> None:
+    def __init__(self, contract: Contract, *, strict: bool = False) -> None:
         self._contract = contract
-        self._tools = {tool.name: _MockTool(tool) for tool in contract.tools}
+        self._strict = strict
+        self._tools = {tool.name: _MockTool(tool, strict=strict) for tool in contract.tools}
         try:
             self._samples = {
                 sample.key: _sdk.build_result("tools/call", _dump(sample.response))
@@ -136,6 +141,8 @@ class MockServer:
         )
         if uri not in self._resource_uris and not matches_template:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown resource: {uri}")
+        if self._strict:
+            raise _never_recorded(f"contents of {uri}")
         logger.warning("resource %s: contents are not recorded, returning a placeholder", uri)
         contents: JsonObject = {"uri": uri, "text": f"[mcp-understudy mock] contents of {uri}"}
         return _sdk.build_result(
@@ -152,6 +159,8 @@ class MockServer:
         if missing := [argument for argument in required if argument not in arguments]:
             message = f"Missing required arguments: {', '.join(missing)}"
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, message)
+        if self._strict:
+            raise _never_recorded(f"messages of prompt {name}")
         logger.warning("prompt %s: messages are not recorded, returning a placeholder", name)
         text = f"[mcp-understudy mock] prompt {name} {json.dumps(arguments, ensure_ascii=False)}"
         message_data: JsonObject = {"role": "user", "content": {"type": "text", "text": text}}
@@ -160,25 +169,28 @@ class MockServer:
         )
 
 
-async def serve_stdio(contract: Contract) -> None:
+async def serve_stdio(contract: Contract, *, strict: bool = False) -> None:
     """Serve a contract over this process's stdin and stdout until the client disconnects."""
-    await _sdk.serve_stdio(MockServer(contract).build())
+    await _sdk.serve_stdio(MockServer(contract, strict=strict).build())
 
 
-def create_http_app(contract: Contract, *, local_only: bool = True) -> Starlette:
+def create_http_app(
+    contract: Contract, *, local_only: bool = True, strict: bool = False
+) -> Starlette:
     """Create an ASGI app that serves a contract over Streamable HTTP at ``HTTP_PATH``.
 
     With ``local_only``, requests must be addressed to this machine by its loopback name.
     """
-    endpoint = _sdk.HttpEndpoint(MockServer(contract).build(), local_only=local_only)
+    server = MockServer(contract, strict=strict).build()
+    endpoint = _sdk.HttpEndpoint(server, local_only=local_only)
     return Starlette(
         routes=[Route(HTTP_PATH, endpoint=endpoint)], lifespan=lambda _app: endpoint.run()
     )
 
 
-async def serve_http(contract: Contract, *, host: str, port: int) -> None:
+async def serve_http(contract: Contract, *, host: str, port: int, strict: bool = False) -> None:
     """Serve a contract over Streamable HTTP until interrupted."""
-    app = create_http_app(contract, local_only=host in _LOOPBACK_HOSTS)
+    app = create_http_app(contract, local_only=host in _LOOPBACK_HOSTS, strict=strict)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     await uvicorn.Server(config).serve()
 
@@ -189,21 +201,29 @@ async def serve_http(contract: Contract, *, host: str, port: int) -> None:
 
 
 class _MockTool:
-    def __init__(self, tool: ToolContract) -> None:
+    def __init__(self, tool: ToolContract, *, strict: bool) -> None:
         self._name = tool.name
         self._input_errors = _validator(tool.input_schema)
-        self._synthetic = self._synthesize(tool.output_schema)
+        self._fallback_kind = "an error" if strict else "a synthetic one"
+        self._fallback = self._refusal() if strict else self._synthesize(tool.output_schema)
 
     def respond(self, arguments: JsonObject) -> JsonObject:
         """Answer a call that has no golden response."""
         if problem := next(self._input_errors(arguments), None):
             return _error_result(f"Input validation error: {problem}")
         logger.warning(
-            "tool %s: no recorded response for %s, returning a synthetic one",
+            "tool %s: no recorded response for %s, returning %s",
             self._name,
             json.dumps(arguments, ensure_ascii=False),
+            self._fallback_kind,
         )
-        return self._synthetic
+        return self._fallback
+
+    def _refusal(self) -> JsonObject:
+        return _error_result(
+            f"[mcp-understudy mock] no response was recorded for {self._name} with these "
+            "arguments. Add the call to a seed file and record again."
+        )
 
     def _synthesize(self, schema: JsonObject | None) -> JsonObject:
         if schema is None:
@@ -225,6 +245,13 @@ class _MockTool:
         if isinstance(value, dict) or _sdk.IS_V2:
             result["structuredContent"] = value
         return result
+
+
+def _never_recorded(subject: str) -> Exception:
+    """Log and build the error for a request that strict mode has no answer to."""
+    logger.warning("%s are never recorded, returning an error", subject)
+    message = f"[mcp-understudy mock] {subject} are never recorded, and strict mode makes none up"
+    return _sdk.protocol_error(_sdk.INTERNAL_ERROR, message)
 
 
 def _error_result(message: str) -> JsonObject:
