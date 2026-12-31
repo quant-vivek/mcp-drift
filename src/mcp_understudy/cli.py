@@ -237,6 +237,12 @@ def mock(
     port: Annotated[
         int, typer.Option("--port", "-p", min=1, max=65535, help="Port to listen on, for HTTP.")
     ] = 8000,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Answer what was not recorded with an error, not made-up data."
+        ),
+    ] = False,
 ) -> None:
     """Serve a contract file as a local MCP server, without the real one."""
     # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
@@ -246,12 +252,12 @@ def mock(
     try:
         loaded = load_contract(contract)
         if transport is ServerTransport.STDIO:
-            asyncio.run(serve_stdio(loaded))
+            asyncio.run(serve_stdio(loaded, strict=strict))
         else:
             address = f"[{host}]" if ":" in host else host
             message = f"Serving {_summary(loaded)} at http://{address}:{port}{HTTP_PATH}"
             _console(stderr=True).print(Text(message), soft_wrap=True)
-            asyncio.run(serve_http(loaded, host=host, port=port))
+            asyncio.run(serve_http(loaded, host=host, port=port, strict=strict))
     except (ContractError, MockError) as error:
         _fail(error)
 

@@ -211,6 +211,16 @@ def test_cropping_when_one_text_continues_the_other() -> None:
     assert len(before) < len(after) < 100
 
 
+def test_mock_strict_refuses_unrecorded_calls(tmp_path: Path) -> None:
+    seed, output = tmp_path / "seed.yaml", tmp_path / "contract.json"
+    seed.write_text("calls: [{tool: get_forecast, arguments: {city: Oslo}}]")
+    mock = (MCP_UNDERSTUDY, "mock", EXAMPLE)
+    for options, is_error in (((), False), (("--strict",), True)):
+        result = run("record", "-o", output, "--seed", seed, *mock, *options)
+        assert result.exit_code == 0, result.output
+        assert load_contract(output).samples[0].response.is_error is is_error
+
+
 def test_mock_keeps_stdout_for_the_protocol() -> None:
     # With no client, stdin ends at once and the server stops without having said anything.
     process = subprocess.run(
