@@ -1,0 +1,299 @@
+{
+  "formatVersion": 1,
+  "server": {
+    "name": "weather",
+    "version": "1.4.0",
+    "title": "Weather",
+    "instructions": "Use these tools for current weather questions. Forecasts cover at most 7 days."
+  },
+  "tools": [
+    {
+      "name": "get_alerts",
+      "title": "Get alerts",
+      "description": "List active severe weather alerts for a country.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "country": {
+            "type": "string",
+            "description": "Two-letter ISO country code.",
+            "minLength": 2,
+            "maxLength": 2
+          }
+        },
+        "required": [
+          "country"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "alerts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "event": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": [
+                    "minor",
+                    "moderate",
+                    "severe",
+                    "extreme"
+                  ]
+                }
+              },
+              "required": [
+                "event",
+                "severity"
+              ]
+            }
+          }
+        },
+        "required": [
+          "alerts"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "get_forecast",
+      "title": "Get forecast",
+      "description": "Get the daily weather forecast for a city. Use get_alerts for severe weather warnings.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "City name, optionally with a country code.",
+            "minLength": 1
+          },
+          "days": {
+            "type": "integer",
+            "description": "Number of days to forecast.",
+            "minimum": 1,
+            "maximum": 7,
+            "default": 3
+          },
+          "units": {
+            "type": "string",
+            "description": "Unit system for temperatures.",
+            "enum": [
+              "metric",
+              "imperial"
+            ],
+            "default": "metric"
+          }
+        },
+        "required": [
+          "city"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string",
+            "enum": [
+              "metric",
+              "imperial"
+            ]
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Day"
+            }
+          }
+        },
+        "required": [
+          "location",
+          "units",
+          "days"
+        ],
+        "$defs": {
+          "Day": {
+            "type": "object",
+            "properties": {
+              "date": {
+                "type": "string",
+                "format": "date"
+              },
+              "high": {
+                "type": "number"
+              },
+              "low": {
+                "type": "number"
+              },
+              "conditions": {
+                "type": "string",
+                "examples": [
+                  "sunny"
+                ]
+              }
+            },
+            "required": [
+              "date",
+              "high",
+              "low",
+              "conditions"
+            ]
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "save_favourite",
+      "title": "Save favourite city",
+      "description": "Add a city to the user's list of favourites. Saving the same city twice has no effect.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "City name."
+          }
+        },
+        "required": [
+          "city"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ],
+  "resources": [
+    {
+      "uri": "weather://units",
+      "name": "units",
+      "description": "Explanation of the supported unit systems.",
+      "mimeType": "text/markdown"
+    }
+  ],
+  "resourceTemplates": [
+    {
+      "uriTemplate": "weather://stations/{station_id}",
+      "name": "station",
+      "description": "Details of a weather station.",
+      "mimeType": "application/json"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "plan_trip",
+      "description": "Plan a trip around the weather.",
+      "arguments": [
+        {
+          "name": "city",
+          "description": "Where to go.",
+          "required": true
+        },
+        {
+          "name": "interests",
+          "description": "What the traveller enjoys."
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {
+      "tool": "get_forecast",
+      "arguments": {
+        "city": "London",
+        "days": 2
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"location\": \"London, GB\", \"units\": \"metric\", \"days\": [{\"date\": \"2026-01-15\", \"high\": 8.5, \"low\": 2.0, \"conditions\": \"rain\"}, {\"date\": \"2026-01-16\", \"high\": 6.0, \"low\": -1.5, \"conditions\": \"snow\"}]}"
+          }
+        ],
+        "structuredContent": {
+          "location": "London, GB",
+          "units": "metric",
+          "days": [
+            {
+              "date": "2026-01-15",
+              "high": 8.5,
+              "low": 2.0,
+              "conditions": "rain"
+            },
+            {
+              "date": "2026-01-16",
+              "high": 6.0,
+              "low": -1.5,
+              "conditions": "snow"
+            }
+          ]
+        },
+        "isError": false
+      }
+    },
+    {
+      "tool": "get_forecast",
+      "arguments": {
+        "city": "Atlantis"
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Unknown city: Atlantis"
+          }
+        ],
+        "isError": true
+      }
+    },
+    {
+      "tool": "get_alerts",
+      "arguments": {
+        "country": "GB"
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"alerts\": []}"
+          }
+        ],
+        "structuredContent": {
+          "alerts": []
+        },
+        "isError": false
+      }
+    },
+    {
+      "tool": "save_favourite",
+      "arguments": {
+        "city": "London"
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Saved London."
+          }
+        ],
+        "isError": false
+      }
+    }
+  ]
+}

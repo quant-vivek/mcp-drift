@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "mcp-drift"
 dynamic = ["version"]
 description = "Contract testing, schema-drift detection and offline mocking for Model Context Protocol (MCP) servers."
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 keywords = ["mcp", "model-context-protocol", "contract-testing", "schema-drift", "mocking", "ai-agents", "langgraph"]
@@ -25,13 +26,17 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "jsonschema>=4.20",
     # Both SDK majors: langchain-mcp-adapters still requires mcp<2, and mcp-drift
     # has to be installable next to the LangGraph agents it protects.
     "mcp>=1.24,<3",
     "pydantic>=2.11,<3",
     "pyyaml>=6.0.2",
     "rich>=13.9",
+    # The mock server's HTTP transport. Both already come with mcp.
+    "starlette>=0.41",
     "typer>=0.16",
+    "uvicorn>=0.31.1",
 ]
 
 [project.scripts]
@@ -43,6 +48,7 @@ dev = [
     "pytest>=8.4",
     "pytest-asyncio>=1.2",
     "ruff>=0.14",
+    "types-jsonschema>=4.20",
     "types-pyyaml>=6.0.12",
 ]
 
@@ -58,7 +64,8 @@ include = ["/src", "/tests", "/examples"]
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["src"]
+files = ["src", "tests"]
+mypy_path = ["tests"]
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
@@ -71,6 +78,7 @@ warn_required_dynamic_aliases = true
 [tool.pytest.ini_options]
 addopts = ["-ra", "--strict-config", "--strict-markers"]
 asyncio_mode = "auto"
+pythonpath = ["tests"]
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -81,8 +89,14 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["A", "ANN", "ASYNC", "B", "C4", "E", "F", "I", "N", "PTH", "RET", "RUF", "S", "SIM", "TC", "UP", "W"]
 
+# Timeouts here are passed on to the MCP SDK, which applies them to each request.
+ignore = ["ASYNC109"]
+
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+# Bridges two incompatible SDK versions, so it is dynamically typed by design.
+"src/mcp_drift/_sdk.py" = ["ANN401"]
+# Tests assert, build arbitrary JSON, and start servers of their own.
+"tests/**" = ["ANN401", "S101", "S603"]
 
 [tool.ruff.lint.flake8-type-checking]
 runtime-evaluated-base-classes = ["pydantic.BaseModel"]

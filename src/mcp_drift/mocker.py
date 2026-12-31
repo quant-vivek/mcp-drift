@@ -1,0 +1,422 @@
+"""Serve a contract as a local MCP server, so that agents can be tested offline.
+
+A call that matches a recorded sample gets the golden response. Any other valid call gets a
+synthetic response that satisfies the tool's output schema, marked with ``SYNTHETIC_KEY`` in
+its ``_meta``. Calls with invalid arguments fail as they would on a real server.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from fractions import Fraction
+from typing import TYPE_CHECKING, Any, Final
+
+import uvicorn
+from jsonschema import exceptions as jsonschema_exceptions
+from jsonschema import validators
+from pydantic import ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from starlette.applications import Starlette
+from starlette.routing import Route
+
+from mcp_drift import _sdk
+from mcp_drift._schema import (
+    Budget,
+    SchemaDocument,
+    TooComplexError,
+    is_number,
+    mapping,
+    string_list,
+)
+from mcp_drift.models import (
+    Contract,
+    JsonObject,
+    ToolCall,
+    ToolContract,
+    describe_validation_error,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from pydantic import BaseModel, JsonValue
+
+SYNTHETIC_KEY: Final = "mcp-drift/synthetic"
+HTTP_PATH: Final = "/mcp"
+
+_LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
+
+logger = logging.getLogger(__name__)
+
+
+class MockError(RuntimeError):
+    """The contract cannot be served."""
+
+
+class MockServer:
+    """Answers MCP requests from a contract.
+
+    Everything that can be prepared is built, and so checked, when the object is created. A
+    contract that cannot be served fails there and not in the middle of an agent's test run.
+    """
+
+    def __init__(self, contract: Contract) -> None:
+        self._contract = contract
+        self._tools = {tool.name: _MockTool(tool) for tool in contract.tools}
+        try:
+            self._samples = {
+                sample.key: _sdk.build_result("tools/call", _dump(sample.response))
+                for sample in contract.samples
+            }
+            self._listings = {
+                method: _sdk.build_listing(method, {key: [_dump(item) for item in items]})
+                for method, key, items in (
+                    ("tools/list", "tools", contract.tools),
+                    ("resources/list", "resources", contract.resources),
+                    ("resources/templates/list", "resourceTemplates", contract.resource_templates),
+                    ("prompts/list", "prompts", contract.prompts),
+                )
+            }
+        except ValidationError as error:
+            raise MockError(
+                f"the contract does not fit the installed MCP SDK ({_sdk.SDK_VERSION}):\n"
+                f"{describe_validation_error(error)}"
+            ) from error
+        self._resource_uris = {_sdk.received_uri(item.uri) for item in contract.resources}
+
+    def build(self) -> Any:  # noqa: ANN401
+        """Create the SDK server that serves this contract."""
+        server = self._contract.server
+        handlers: dict[str, _sdk.Handler] = {}
+        if self._contract.tools:
+            handlers |= {"tools/list": self._listing("tools/list"), "tools/call": self._call_tool}
+        if self._contract.resources or self._contract.resource_templates:
+            handlers |= {
+                "resources/list": self._listing("resources/list"),
+                "resources/templates/list": self._listing("resources/templates/list"),
+                "resources/read": self._read_resource,
+            }
+        if self._contract.prompts:
+            handlers |= {
+                "prompts/list": self._listing("prompts/list"),
+                "prompts/get": self._get_prompt,
+            }
+        return _sdk.create_server(
+            name=server.name,
+            version=server.version,
+            title=server.title,
+            instructions=server.instructions,
+            handlers=handlers,
+        )
+
+    def _listing(self, method: str) -> _sdk.Handler:
+        async def handle(_params: JsonObject) -> Any:  # noqa: ANN401
+            return self._listings[method]
+
+        return handle
+
+    async def _call_tool(self, params: JsonObject) -> Any:  # noqa: ANN401
+        call = ToolCall(tool=str(params["name"]), arguments=mapping(params, "arguments"))
+        tool = self._tools.get(call.tool)
+        if tool is None:
+            raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown tool: {call.tool}")
+        if (golden := self._samples.get(call.key)) is not None:
+            return golden
+        return _sdk.build_result("tools/call", tool.respond(call.arguments))
+
+    async def _read_resource(self, params: JsonObject) -> Any:  # noqa: ANN401
+        uri = str(params["uri"])
+        # Matching the fixed start of a template is enough to tell a plausible URI from a typo.
+        matches_template = any(
+            uri.startswith(template.uri_template.partition("{")[0])
+            for template in self._contract.resource_templates
+        )
+        if uri not in self._resource_uris and not matches_template:
+            raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown resource: {uri}")
+        logger.warning("resource %s: contents are not recorded, returning a placeholder", uri)
+        contents: JsonObject = {"uri": uri, "text": f"[mcp-drift mock] contents of {uri}"}
+        return _sdk.build_result(
+            "resources/read", {"contents": [contents], "_meta": {SYNTHETIC_KEY: True}}
+        )
+
+    async def _get_prompt(self, params: JsonObject) -> Any:  # noqa: ANN401
+        name = str(params["name"])
+        prompt = next((prompt for prompt in self._contract.prompts if prompt.name == name), None)
+        if prompt is None:
+            raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown prompt: {name}")
+        arguments = mapping(params, "arguments")
+        required = [argument.name for argument in prompt.arguments or [] if argument.is_required]
+        if missing := [argument for argument in required if argument not in arguments]:
+            message = f"Missing required arguments: {', '.join(missing)}"
+            raise _sdk.protocol_error(_sdk.INVALID_PARAMS, message)
+        logger.warning("prompt %s: messages are not recorded, returning a placeholder", name)
+        text = f"[mcp-drift mock] prompt {name} {json.dumps(arguments, ensure_ascii=False)}"
+        message_data: JsonObject = {"role": "user", "content": {"type": "text", "text": text}}
+        return _sdk.build_result(
+            "prompts/get", {"messages": [message_data], "_meta": {SYNTHETIC_KEY: True}}
+        )
+
+
+async def serve_stdio(contract: Contract) -> None:
+    """Serve a contract over this process's stdin and stdout until the client disconnects."""
+    await _sdk.serve_stdio(MockServer(contract).build())
+
+
+def create_http_app(contract: Contract, *, local_only: bool = True) -> Starlette:
+    """Create an ASGI app that serves a contract over Streamable HTTP at ``HTTP_PATH``.
+
+    With ``local_only``, requests must be addressed to this machine by its loopback name.
+    """
+    endpoint = _sdk.HttpEndpoint(MockServer(contract).build(), local_only=local_only)
+    return Starlette(
+        routes=[Route(HTTP_PATH, endpoint=endpoint)], lifespan=lambda _app: endpoint.run()
+    )
+
+
+async def serve_http(contract: Contract, *, host: str, port: int) -> None:
+    """Serve a contract over Streamable HTTP until interrupted."""
+    app = create_http_app(contract, local_only=host in _LOOPBACK_HOSTS)
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    await uvicorn.Server(config).serve()
+
+
+# --------------------------------------------------------------------------------------
+# Responses to calls that were not recorded
+# --------------------------------------------------------------------------------------
+
+
+class _MockTool:
+    def __init__(self, tool: ToolContract) -> None:
+        self._name = tool.name
+        self._input_errors = _validator(tool.input_schema)
+        self._synthetic = self._synthesize(tool.output_schema)
+
+    def respond(self, arguments: JsonObject) -> JsonObject:
+        """Answer a call that has no golden response."""
+        if problem := next(self._input_errors(arguments), None):
+            return _error_result(f"Input validation error: {problem}")
+        logger.warning(
+            "tool %s: no recorded response for %s, returning a synthetic one",
+            self._name,
+            json.dumps(arguments, ensure_ascii=False),
+        )
+        return self._synthetic
+
+    def _synthesize(self, schema: JsonObject | None) -> JsonObject:
+        if schema is None:
+            text = f"[mcp-drift mock] {self._name} has no recorded response for these arguments"
+            return {"content": [{"type": "text", "text": text}], "_meta": {SYNTHETIC_KEY: True}}
+        try:
+            value = synthesize(schema)
+        except SynthesisError as error:
+            return _error_result(
+                f"[mcp-drift mock] cannot make up a response for {self._name} ({error}). "
+                "Record a sample call with these arguments instead."
+            )
+        result: JsonObject = {
+            "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+            "_meta": {SYNTHETIC_KEY: True},
+        }
+        if isinstance(value, dict) or _sdk.IS_V2:
+            result["structuredContent"] = value
+        return result
+
+
+def _error_result(message: str) -> JsonObject:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _dump(model: BaseModel) -> JsonObject:
+    return model.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _validator(schema: JsonObject) -> Callable[[JsonValue], Iterator[str]]:
+    """A function that yields what is wrong with a value.
+
+    It yields nothing if the schema itself cannot be used: a real server with a faulty schema
+    still answers calls. Remote references are never fetched, since the mock is for offline use.
+    """
+    validator_class = validators.validator_for(schema, default=validators.Draft202012Validator)
+    try:
+        validator_class.check_schema(schema)
+    except jsonschema_exceptions.SchemaError as error:
+        logger.warning("not validating against an invalid schema: %s", error.message)
+        return lambda _value: iter(())
+    validator = validator_class(schema, registry=Registry())
+
+    def problems(value: JsonValue) -> Iterator[str]:
+        try:
+            for error in validator.iter_errors(value):
+                yield f"{error.json_path}: {error.message}"
+        except (Unresolvable, RecursionError) as error:
+            logger.warning("not validating against an unusable schema: %s", error)
+
+    return problems
+
+
+# --------------------------------------------------------------------------------------
+# Making up values
+# --------------------------------------------------------------------------------------
+
+_MAX_STEPS: Final = 10_000
+_MAX_OPTIONAL_DEPTH: Final = 4
+_MAX_TEXT: Final = 100_000
+
+_TEXT_BY_FORMAT: Final = {
+    "date-time": "2025-01-01T00:00:00Z",
+    "date": "2025-01-01",
+    "time": "00:00:00Z",
+    "duration": "P1D",
+    "email": "user@example.com",
+    "hostname": "example.com",
+    "ipv4": "192.0.2.1",
+    "ipv6": "2001:db8::1",
+    "uri": "https://example.com/",
+    "uri-reference": "/",
+    "url": "https://example.com/",
+    "uuid": "00000000-0000-4000-8000-000000000000",
+}
+
+
+class SynthesisError(ValueError):
+    """No valid value could be made up for a schema."""
+
+
+def synthesize(schema: JsonObject) -> JsonValue:
+    """Make up a value that is valid under a schema. The same schema always gives the same value.
+
+    Raises:
+        SynthesisError: The schema has a rule this does not know how to satisfy, such as a
+            ``pattern``, or it is too complex.
+    """
+    try:
+        value = _Synthesizer(schema).value(schema, depth=0)
+    except (TooComplexError, RecursionError) as error:
+        raise SynthesisError("its output schema is too complex") from error
+    if problem := next(_validator(schema)(value), None):
+        raise SynthesisError(problem)
+    return value
+
+
+class _Synthesizer:
+    def __init__(self, root: JsonObject) -> None:
+        self._document = SchemaDocument(root, Budget(_MAX_STEPS))
+
+    def value(self, schema: JsonValue, depth: int) -> JsonValue:
+        node = self._document.resolve(schema)
+        if node is None:
+            raise SynthesisError("its output schema is malformed")
+        # A value the author of the schema chose is more realistic than a made-up one.
+        examples = node.get("examples")
+        candidates = [*examples] if isinstance(examples, list) else []
+        if node.get("default") is not None:
+            candidates.append(node["default"])
+        for candidate in candidates:
+            if self._is_valid(candidate, node):
+                return candidate
+
+        branches = self._document.branches(node)
+        if depth > _MAX_OPTIONAL_DEPTH:
+            # Take the quickest way out of a recursive schema.
+            branches.sort(key=lambda branch: branch.get("type") != "null")
+        return self._branch_value(branches[0], depth)
+
+    def _is_valid(self, value: JsonValue, node: JsonObject) -> bool:
+        definitions = {
+            key: item
+            for key, item in self._document.root.items()
+            if key in ("$defs", "definitions")
+        }
+        return next(_validator({**definitions, **node})(value), None) is None
+
+    def _branch_value(self, branch: JsonObject, depth: int) -> JsonValue:
+        choices = branch.get("enum")
+        if isinstance(choices, list) and choices:
+            return choices[0]
+        match branch.get("type"):
+            case "object":
+                return self._object(branch, depth)
+            case "array":
+                return self._array(branch, depth)
+            case "integer" | "number" as kind:
+                return _number(branch, whole=kind == "integer")
+            case "boolean":
+                return False
+            case "null":
+                return None
+            case _:
+                return _text(branch)
+
+    def _object(self, branch: JsonObject, depth: int) -> JsonObject:
+        properties, required = mapping(branch, "properties"), string_list(branch, "required")
+        names = list(dict.fromkeys([*properties, *required]))
+        if depth > _MAX_OPTIONAL_DEPTH:
+            names = [name for name in names if name in required]
+        return {
+            name: self.value(properties.get(name, True), depth + 1)
+            for name in names
+            if properties.get(name) is not False
+        }
+
+    def _array(self, branch: JsonObject, depth: int) -> list[JsonValue]:
+        prefix = branch.get("prefixItems")
+        items = [self.value(item, depth + 1) for item in prefix] if isinstance(prefix, list) else []
+        minimum, maximum = branch.get("minItems"), branch.get("maxItems")
+        # One item shows a consumer more than an empty list does.
+        wanted = 0 if items or depth > _MAX_OPTIONAL_DEPTH else 1
+        if is_number(minimum):
+            wanted = max(wanted, int(minimum))
+        if is_number(maximum):
+            wanted = min(wanted, int(maximum))
+        rest = branch.get("items", True)
+        while len(items) < wanted and rest is not False:
+            items.append(self.value(rest, depth + 1))
+        return items
+
+
+def _number(branch: JsonObject, *, whole: bool) -> int | float:
+    """Zero if the schema allows it, and otherwise a valid number close to a bound."""
+
+    def bound(keyword: str, otherwise: float) -> float:
+        value = branch.get(keyword)
+        return value if is_number(value) else otherwise
+
+    low, above = bound("minimum", -math.inf), bound("exclusiveMinimum", -math.inf)
+    high, below = bound("maximum", math.inf), bound("exclusiveMaximum", math.inf)
+    lowest, highest = max(low, above), min(high, below)
+    step = bound("multipleOf", 0)
+    if whole:
+        # The whole multiples of p/q, in lowest terms, are the multiples of p.
+        step = Fraction(str(step)).numerator if step else 1
+
+    candidates: list[float] = [0]
+    if step:
+        if math.isfinite(lowest):
+            candidates += [math.ceil(lowest / step) * step, (math.floor(lowest / step) + 1) * step]
+        if math.isfinite(highest):
+            candidates += [
+                math.floor(highest / step) * step,
+                (math.ceil(highest / step) - 1) * step,
+            ]
+    else:
+        finite = [value for value in (lowest, highest) if math.isfinite(value)]
+        candidates += [*finite, *(value + 1 for value in finite), *(value - 1 for value in finite)]
+        candidates.append(sum(finite) / max(len(finite), 1))
+    value = next((n for n in candidates if low <= n <= high and above < n < below), 0)
+    return int(value) if value == int(value) else value
+
+
+def _text(branch: JsonObject) -> str:
+    known = branch.get("format")
+    text = _TEXT_BY_FORMAT.get(known, "mock") if isinstance(known, str) else "mock"
+    minimum, maximum = branch.get("minLength"), branch.get("maxLength")
+    if is_number(minimum):
+        if minimum > _MAX_TEXT:
+            raise SynthesisError("its output schema asks for a very long text")
+        text = text.ljust(math.ceil(minimum), "x")
+    if is_number(maximum):
+        text = text[: int(maximum)]
+    return text
