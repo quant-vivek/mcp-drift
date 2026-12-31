@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from mcp_drift.models import JsonObject
+    from mcp_understudy.models import JsonObject
 
 
 class TooComplexError(Exception):

@@ -114,8 +114,8 @@ jobs:
         run: uvx twine check --strict dist/*
       - name: Install the wheel into a clean environment
         run: uv pip install dist/*.whl
-      - run: mcp-drift --version
+      - run: mcp-understudy --version
       - name: Check the example against its own mock
         run: >
-          mcp-drift verify --strict --contract examples/weather.drift.json
-          mcp-drift mock examples/weather.drift.json
+          mcp-understudy verify --strict --contract examples/weather.drift.json
+          mcp-understudy mock examples/weather.drift.json

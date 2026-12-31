@@ -20,7 +20,7 @@ from pydantic import AnyUrl, BaseModel, ConfigDict
 if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
-    from mcp_drift.models import JsonObject
+    from mcp_understudy.models import JsonObject
 
 SDK_VERSION: Final = version("mcp")
 IS_V2: Final = int(SDK_VERSION.partition(".")[0]) >= 2
@@ -146,7 +146,7 @@ async def connect(
     transport: Transport, *, timeout: float, client_version: str
 ) -> AsyncIterator[Connection]:
     """Open a session over a transport and perform the protocol handshake."""
-    client_info = _types.Implementation(name="mcp-drift", version=client_version)
+    client_info = _types.Implementation(name="mcp-understudy", version=client_version)
     if IS_V2:
         client_class: Any = import_module("mcp").Client
         async with client_class(

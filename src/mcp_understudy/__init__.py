@@ -1,6 +1,6 @@
-"""Contract testing, schema-drift detection and offline mocking for MCP servers."""
+"""Record MCP servers, mock them offline, and find out when they change."""
 
-from mcp_drift.differ import (
+from mcp_understudy.differ import (
     Change,
     ChangeKind,
     DriftReport,
@@ -8,14 +8,14 @@ from mcp_drift.differ import (
     description_drift,
     diff_contracts,
 )
-from mcp_drift.models import (
+from mcp_understudy.models import (
     Contract,
     ContractError,
     load_contract,
     save_contract,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Change",

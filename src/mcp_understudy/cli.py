@@ -1,4 +1,4 @@
-"""The ``mcp-drift`` command.
+"""The ``mcp-understudy`` command.
 
 Exit codes: 0 when all is well, 1 when ``verify`` finds drift, and 2 when the command could not
 do its job. CI can therefore tell a changed server from one that is down.
@@ -24,9 +24,9 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from mcp_drift.differ import Severity, diff_contracts
-from mcp_drift.mocker import HTTP_PATH, MockError, serve_http, serve_stdio
-from mcp_drift.models import (
+from mcp_understudy.differ import Severity, diff_contracts
+from mcp_understudy.mocker import HTTP_PATH, MockError, serve_http, serve_stdio
+from mcp_understudy.models import (
     DEFAULT_CONTRACT_PATH,
     Contract,
     ContractError,
@@ -34,7 +34,7 @@ from mcp_drift.models import (
     load_contract,
     save_contract,
 )
-from mcp_drift.recorder import (
+from mcp_understudy.recorder import (
     DEFAULT_TIMEOUT,
     HttpTarget,
     RecordError,
@@ -47,7 +47,7 @@ from mcp_drift.recorder import (
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
-    from mcp_drift.differ import Change, DriftReport
+    from mcp_understudy.differ import Change, DriftReport
 
 EXIT_ERROR: Final = 2
 
@@ -62,7 +62,7 @@ app = typer.Typer(
     no_args_is_help=True,
     # Local variables can hold credentials passed as headers or environment variables.
     pretty_exceptions_show_locals=False,
-    help="Contract testing, schema-drift detection and offline mocking for MCP servers.",
+    help="Record MCP servers, mock them offline, and find out when they change.",
 )
 
 # Everything after the first word of TARGET belongs to the server's own command line.
@@ -128,7 +128,7 @@ TimeoutOption = Annotated[
 
 def _print_version(requested: bool) -> None:
     if requested:
-        typer.echo(f"mcp-drift {version('mcp-drift-check')} (mcp {version('mcp')})")
+        typer.echo(f"mcp-understudy {version('mcp-understudy')} (mcp {version('mcp')})")
         raise typer.Exit
 
 
@@ -141,7 +141,7 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """Contract testing, schema-drift detection and offline mocking for MCP servers."""
+    """Record MCP servers, mock them offline, and find out when they change."""
 
 
 @app.command(context_settings=_TARGET_LAST)
@@ -240,7 +240,7 @@ def mock(
 ) -> None:
     """Serve a contract file as a local MCP server, without the real one."""
     # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
-    logging.basicConfig(level=logging.WARNING, format="mcp-drift: %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="mcp-understudy: %(message)s")
     # Version 1 of the SDK logs a traceback here whenever an HTTP client simply disconnects.
     logging.getLogger("mcp.server.streamable_http").setLevel(logging.CRITICAL)
     try:
@@ -278,7 +278,7 @@ def _parse_target(
     if headers or transport is not ClientTransport.AUTO:
         raise typer.BadParameter("--header and --transport only apply to a server given as a URL.")
     if len(words) == 1 and shutil.which(first) is None:
-        # A whole command line in one argument, as in `mcp-drift record "python server.py"`.
+        # A whole command line in one argument, as in `mcp-understudy record "python server.py"`.
         words = shlex.split(first, posix=os.name != "nt") or words
     return StdioTarget(words[0], tuple(words[1:]), dict(map(_parse_env, env)))
 

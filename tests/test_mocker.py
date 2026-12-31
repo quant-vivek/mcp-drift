@@ -13,22 +13,22 @@ from urllib.parse import urlsplit
 import pytest
 from jsonschema import Draft202012Validator
 
-from helpers import EXAMPLE, INTEGER, MCP_DRIFT, NULL, STRING, contract, obj, tool
-from mcp_drift import _sdk, diff_contracts, load_contract
-from mcp_drift.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
-from mcp_drift.models import ToolCall
-from mcp_drift.recorder import HttpTarget, StdioTarget, Target, record_contract
+from helpers import EXAMPLE, INTEGER, MCP_UNDERSTUDY, NULL, STRING, contract, obj, tool
+from mcp_understudy import _sdk, diff_contracts, load_contract
+from mcp_understudy.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
+from mcp_understudy.models import ToolCall
+from mcp_understudy.recorder import HttpTarget, StdioTarget, Target, record_contract
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-STDIO_MOCK = StdioTarget(MCP_DRIFT, ("mock", str(EXAMPLE)))
+STDIO_MOCK = StdioTarget(MCP_UNDERSTUDY, ("mock", str(EXAMPLE)))
 
 
 @asynccontextmanager
 async def _client() -> AsyncIterator[_sdk.Connection]:
     """A client connected to the example contract, mocked over stdio."""
-    transport = _sdk.stdio_transport(MCP_DRIFT, ["mock", str(EXAMPLE)], {}, None)
+    transport = _sdk.stdio_transport(MCP_UNDERSTUDY, ["mock", str(EXAMPLE)], {}, None)
     async with _sdk.connect(transport, timeout=30, client_version="test") as connection:
         yield connection
 
@@ -258,7 +258,7 @@ async def test_langgraph_agent_runs_against_the_mock(transport: str, http_mock_u
 
     server: dict[str, Any] = {"transport": "streamable_http", "url": http_mock_url}
     if transport == "stdio":
-        server = {"transport": "stdio", "command": MCP_DRIFT, "args": ["mock", str(EXAMPLE)]}
+        server = {"transport": "stdio", "command": MCP_UNDERSTUDY, "args": ["mock", str(EXAMPLE)]}
     tools = await client.MultiServerMCPClient({"weather": server}).get_tools()
 
     graph = graphs.StateGraph(graphs.MessagesState)

@@ -7,11 +7,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from helpers import MCP_DRIFT, SERVER_SCRIPT, contract
-from mcp_drift import _sdk, recorder
-from mcp_drift.differ import diff_contracts
-from mcp_drift.models import ToolCall, save_contract
-from mcp_drift.recorder import HttpTarget, RecordError, StdioTarget, load_calls, record_contract
+from helpers import MCP_UNDERSTUDY, SERVER_SCRIPT, contract
+from mcp_understudy import _sdk, recorder
+from mcp_understudy.differ import diff_contracts
+from mcp_understudy.models import ToolCall, save_contract
+from mcp_understudy.recorder import (
+    HttpTarget,
+    RecordError,
+    StdioTarget,
+    load_calls,
+    record_contract,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,7 +43,7 @@ async def test_records_resource_uris_exactly_as_declared(tmp_path: Path) -> None
     declared = contract(resources=[{"uri": "http://example.com", "name": "site"}])
     path = tmp_path / "contract.json"
     save_contract(declared, path)
-    recorded = await record_contract(StdioTarget(MCP_DRIFT, ("mock", str(path))))
+    recorded = await record_contract(StdioTarget(MCP_UNDERSTUDY, ("mock", str(path))))
     assert recorded.resources == declared.resources
 
 

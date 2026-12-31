@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from helpers import EXAMPLE, contract, tool
-from mcp_drift import Contract, ContractError, load_contract, save_contract
-from mcp_drift.models import ToolCall
+from mcp_understudy import Contract, ContractError, load_contract, save_contract
+from mcp_understudy.models import ToolCall
 
 if TYPE_CHECKING:
     from pathlib import Path
