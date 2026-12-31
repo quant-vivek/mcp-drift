@@ -27,6 +27,7 @@ IS_V2: Final = int(SDK_VERSION.partition(".")[0]) >= 2
 
 INVALID_PARAMS: Final = -32602
 METHOD_NOT_FOUND: Final = -32601
+INTERNAL_ERROR: Final = -32603
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
