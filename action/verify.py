@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,8 @@ EXIT_ERROR = 2
 MAX_ROWS = 100
 MAX_CELL = 240
 CONTEXT = 30
+
+COLOUR = re.compile(r"\x1b\[[\d;]*m")
 
 
 def main() -> int:
@@ -45,7 +48,8 @@ def main() -> int:
                 check=False,
             ).returncode
         for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            print(f"| {_visible(line).replace('##', '# #')}")
+            # Colours only get in the way here, and Typer always uses them in GitHub Actions.
+            print(f"| {_visible(COLOUR.sub('', line)).replace('##', '# #')}")
 
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))

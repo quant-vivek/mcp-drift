@@ -44,6 +44,7 @@ def act(tmp_path: Path) -> Callable[..., Outcome]:
             [sys.executable, str(SCRIPT)],
             env={
                 **os.environ,
+                "GITHUB_ACTIONS": "true",  # Makes Typer use colours, even in a file.
                 "RUNNER_TEMP": str(tmp_path),
                 "GITHUB_STEP_SUMMARY": str(summary),
                 "GITHUB_OUTPUT": str(output),
@@ -182,11 +183,14 @@ def test_server_errors_cannot_run_workflow_commands(
     server.write_text(
         "import sys\n"
         "sys.stderr.write('started\\n::error::x\\r  ::warning::y\\nz ##[error]z \\x1b[2J\\n')\n"
+        "sys.stderr.write('\\x1b[31mcolour\\x1b[0m\\n')\n"
     )
     result = act(target=f'"{sys.executable}" "{server}"', contract=str(EXAMPLE))
     assert result.exit_code == 2
     assert "started" in result.log
     assert "\x1b" not in result.log
+    assert "colour" in result.log
+    assert "[31m" not in result.log
     _assert_no_workflow_commands(result.log)
 
 
