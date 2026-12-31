@@ -1,0 +1,271 @@
+"""The mock server, as seen by real MCP clients."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import time
+from contextlib import asynccontextmanager
+from http.client import HTTPConnection
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from helpers import EXAMPLE, INTEGER, MCP_DRIFT, NULL, STRING, contract, obj, tool
+from mcp_drift import _sdk, diff_contracts, load_contract
+from mcp_drift.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
+from mcp_drift.models import ToolCall
+from mcp_drift.recorder import HttpTarget, StdioTarget, Target, record_contract
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+STDIO_MOCK = StdioTarget(MCP_DRIFT, ("mock", str(EXAMPLE)))
+
+
+@asynccontextmanager
+async def _client() -> AsyncIterator[_sdk.Connection]:
+    """A client connected to the example contract, mocked over stdio."""
+    transport = _sdk.stdio_transport(MCP_DRIFT, ["mock", str(EXAMPLE)], {}, None)
+    async with _sdk.connect(transport, timeout=30, client_version="test") as connection:
+        yield connection
+
+
+async def _call(connection: _sdk.Connection, name: str, **arguments: object) -> dict[str, Any]:
+    params: Any = {"name": name, "arguments": arguments}
+    return await connection.request("tools/call", params)
+
+
+async def _assert_mock_matches_example(target: Target) -> None:
+    original = load_contract(EXAMPLE)
+    calls = [ToolCall(tool=item.tool, arguments=item.arguments) for item in original.samples]
+    recorded = await record_contract(target, calls=calls)
+    changes = [
+        change
+        for change in diff_contracts(original, recorded).changes
+        # Decided between client and server, and SDK version 1 cannot serve a title.
+        if (change.subject, change.path) not in {("server", "protocolVersion"), ("server", "title")}
+    ]
+    assert changes == []
+    assert recorded.samples == original.samples
+
+
+async def test_recording_the_mock_over_stdio_gives_the_contract_back() -> None:
+    await _assert_mock_matches_example(STDIO_MOCK)
+
+
+async def test_recording_the_mock_over_http_gives_the_contract_back(http_mock_url: str) -> None:
+    await _assert_mock_matches_example(HttpTarget(http_mock_url))
+
+
+# -- tool calls --------------------------------------------------------------------------
+
+
+async def test_tool_calls() -> None:
+    example = load_contract(EXAMPLE)
+    output_schema = next(t for t in example.tools if t.name == "get_forecast").output_schema
+    assert output_schema is not None
+    async with _client() as connection:
+        # Argument order and number notation do not matter.
+        golden = await _call(connection, "get_forecast", days=2.0, city="London")
+        assert golden["structuredContent"]["location"] == "London, GB"
+        assert SYNTHETIC_KEY not in golden.get("_meta", {})
+
+        recorded_failure = await _call(connection, "get_forecast", city="Atlantis")
+        assert recorded_failure["isError"] is True
+
+        synthetic = await _call(connection, "get_forecast", city="Oslo")
+        assert synthetic["_meta"][SYNTHETIC_KEY] is True
+        assert not synthetic.get("isError")
+        Draft202012Validator(output_schema).validate(synthetic["structuredContent"])
+        assert json.loads(synthetic["content"][0]["text"]) == synthetic["structuredContent"]
+
+        without_schema = await _call(connection, "save_favourite", city="Oslo")
+        assert without_schema["_meta"][SYNTHETIC_KEY] is True
+        assert "structuredContent" not in without_schema
+
+        invalid = await _call(connection, "get_forecast", city="Oslo", days=100)
+        assert invalid["isError"] is True
+        assert "$.days: 100 is greater than the maximum" in invalid["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "message"),
+    [
+        ("tools/call", {"name": "nope", "arguments": {}}, "Unknown tool: nope"),
+        ("resources/read", {"uri": "other://x"}, "Unknown resource: other://x"),
+        ("prompts/get", {"name": "nope"}, "Unknown prompt: nope"),
+        ("prompts/get", {"name": "plan_trip", "arguments": {}}, "Missing required arguments: city"),
+    ],
+)
+async def test_invalid_requests(method: str, params: dict[str, Any], message: str) -> None:
+    async with _client() as connection:
+        with pytest.raises(_sdk.ProtocolError, match=message) as caught:
+            await connection.request(method, params)
+    assert _sdk.error_code(caught.value) == _sdk.INVALID_PARAMS
+
+
+async def test_resources_and_prompts_get_placeholders() -> None:
+    async with _client() as connection:
+        for uri in ("weather://units", "weather://stations/42"):
+            result: Any = await connection.request("resources/read", {"uri": uri})
+            assert result["_meta"][SYNTHETIC_KEY] is True
+            assert uri in result["contents"][0]["text"]
+        prompt: Any = await connection.request(
+            "prompts/get", {"name": "plan_trip", "arguments": {"city": "Oslo"}}
+        )
+        assert prompt["_meta"][SYNTHETIC_KEY] is True
+        assert "Oslo" in prompt["messages"][0]["content"]["text"]
+
+
+def test_http_rejects_requests_addressed_to_another_host(http_mock_url: str) -> None:
+    address = urlsplit(http_mock_url)
+    connection = HTTPConnection(address.netloc, timeout=10)
+    headers = {"Host": "attacker.test", "Content-Type": "application/json"}
+    connection.request("POST", address.path, body=b"{}", headers=headers)
+    status = connection.getresponse().status
+    connection.close()
+    assert status in {403, 421}
+
+
+# -- contracts that are hard to serve ----------------------------------------------------
+
+
+async def _respond(declared: dict[str, Any], **arguments: Any) -> Any:
+    server = MockServer(contract(tools=[declared]))
+    return await server._call_tool({"name": declared["name"], "arguments": arguments})
+
+
+async def test_output_that_cannot_be_made_up_is_an_error() -> None:
+    result = await _respond(tool(outputSchema=obj("x", x={**STRING, "pattern": "^z$"})))
+    assert _sdk._dump(result)["isError"] is True
+    assert "Record a sample call" in result.content[0].text
+
+
+async def test_unusable_input_schema_does_not_block_the_tool() -> None:
+    result = await _respond(tool(inputSchema={"type": "nonsense"}), anything=1)
+    assert _sdk._dump(result)["isError"] is False
+
+
+async def test_remote_references_are_never_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_arguments: object, **_options: object) -> None:
+        pytest.fail("tried to use the network")
+
+    monkeypatch.setattr("socket.socket.connect", refuse)
+    remote = {"$ref": "http://127.0.0.1:9/schema.json"}
+    result = await _respond(tool(inputSchema=obj(x=remote)), x=1)
+    assert _sdk._dump(result)["isError"] is False
+
+
+def test_contract_that_the_sdk_cannot_express_fails_at_startup() -> None:
+    sample = {"tool": "t", "response": {"content": [{"type": "hologram"}]}}
+    with pytest.raises(MockError, match="does not fit the installed MCP SDK"):
+        MockServer(contract(tools=[tool()], samples=[sample]))
+
+
+def test_empty_contract_can_be_served() -> None:
+    MockServer(contract()).build()
+
+
+# -- made-up values ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (STRING, "mock"),
+        ({**STRING, "minLength": 6}, "mockxx"),
+        ({**STRING, "maxLength": 2}, "mo"),
+        ({**STRING, "format": "date"}, "2025-01-01"),
+        ({**STRING, "examples": ["sunny"]}, "sunny"),
+        ({**STRING, "default": "metric"}, "metric"),
+        ({**INTEGER, "default": "not an integer"}, 0),
+        ({"const": 7}, 7),
+        ({"enum": ["a", "b"]}, "a"),
+        ({"type": "boolean"}, False),
+        (NULL, None),
+        ({"type": ["string", "null"], "default": None}, "mock"),
+        ({"anyOf": [INTEGER, STRING]}, 0),
+        ({"allOf": [STRING, {"maxLength": 3}]}, "moc"),
+        ({"type": "array", "items": STRING}, ["mock"]),
+        ({"type": "array", "items": STRING, "minItems": 2}, ["mock", "mock"]),
+        ({"type": "array", "items": STRING, "maxItems": 0}, []),
+        ({"type": "array", "prefixItems": [STRING, INTEGER], "items": False}, ["mock", 0]),
+        (obj("a", a=STRING, b=INTEGER), {"a": "mock", "b": 0}),
+        ({"type": "object", "required": ["undescribed"]}, {"undescribed": "mock"}),
+        ({"type": "object"}, {}),
+        ({}, "mock"),
+    ],
+)
+def test_synthesize(schema: dict[str, Any], expected: object) -> None:
+    assert synthesize(schema) == expected
+
+
+def test_synthesize_ends_recursive_schemas() -> None:
+    this = {"$ref": "#/$defs/Node"}
+    children = {"type": "array", "items": this}
+    node = obj("next", "children", next={"anyOf": [this, NULL]}, children=children)
+    schema: dict[str, Any] = {**this, "$defs": {"Node": node}}
+    Draft202012Validator(schema).validate(synthesize(schema))
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {**STRING, "pattern": "^z+$"},
+        {**STRING, "minLength": 10**12},
+        {"type": "array", "minItems": 10**9},
+        {"$ref": "#/$defs/N", "$defs": {"N": obj("n", n={"$ref": "#/$defs/N"})}},
+        {"properties": []},
+        {"not": {}},
+        {**INTEGER, "minimum": 2, "maximum": 1},
+    ],
+    ids=["pattern", "long-text", "long-array", "endless", "malformed", "nothing", "empty-range"],
+)
+def test_synthesize_gives_up_quickly(schema: dict[str, Any]) -> None:
+    started = time.monotonic()
+    with pytest.raises(SynthesisError):
+        synthesize(schema)
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("kind", ["integer", "number"])
+def test_synthesize_finds_a_number_whenever_there_is_one(kind: str) -> None:
+    bounds = [None, -7, -0.05, 0, 0.05, 3.2, 7]
+    keywords = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+    grid = [i / 4 for i in range(-60, 61)] + [-0.06, -0.01, 0.01, 0.06, 3.1, 3.3, 6.9]
+    for values in itertools.product(bounds, bounds, bounds, bounds, [None, 5, 0.25]):
+        limits = {k: v for k, v in zip(keywords, values, strict=True) if v is not None}
+        schema: dict[str, Any] = {"type": kind, **limits}
+        try:
+            synthesize(schema)  # Checks its own answer.
+        except SynthesisError:
+            validator = Draft202012Validator(schema)
+            assert not any(validator.is_valid(number) for number in grid), schema
+
+
+# -- agents ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_langgraph_agent_runs_against_the_mock(transport: str, http_mock_url: str) -> None:
+    client: Any = pytest.importorskip("langchain_mcp_adapters.client")
+    graphs: Any = pytest.importorskip("langgraph.graph")
+    prebuilt: Any = pytest.importorskip("langgraph.prebuilt")
+    messages: Any = pytest.importorskip("langchain_core.messages")
+
+    server: dict[str, Any] = {"transport": "streamable_http", "url": http_mock_url}
+    if transport == "stdio":
+        server = {"transport": "stdio", "command": MCP_DRIFT, "args": ["mock", str(EXAMPLE)]}
+    tools = await client.MultiServerMCPClient({"weather": server}).get_tools()
+
+    graph = graphs.StateGraph(graphs.MessagesState)
+    graph.add_node("tools", prebuilt.ToolNode(tools))
+    graph.set_entry_point("tools")
+    graph.set_finish_point("tools")
+    request = {"name": "get_forecast", "args": {"city": "London", "days": 2}, "id": "1"}
+    state = {"messages": [messages.AIMessage("", tool_calls=[request])]}
+    answer = (await graph.compile().ainvoke(state))["messages"][-1]
+    assert "London, GB" in str(answer.content)

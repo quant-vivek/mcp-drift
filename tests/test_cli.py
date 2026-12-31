@@ -1,0 +1,223 @@
+"""The command line: exit codes, messages and output."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from typer.testing import CliRunner
+
+from helpers import EXAMPLE, MCP_DRIFT, SERVER_SCRIPT, contract, tool
+from mcp_drift import load_contract, save_contract
+from mcp_drift.cli import _crop_to_difference, app
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+SERVER = (sys.executable, str(SERVER_SCRIPT))
+
+
+def run(*arguments: object) -> Any:
+    """Run the command in this process."""
+    return CliRunner().invoke(app, [str(argument) for argument in arguments])
+
+
+def _write(path: Path, *tools: dict[str, Any]) -> Path:
+    save_contract(contract(tools=list(tools)), path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A contract recorded from the real test server."""
+    path = tmp_path_factory.mktemp("recorded") / "contract.json"
+    result = run("record", "--output", path, *SERVER)
+    assert result.exit_code == 0, result.output
+    return path
+
+
+# -- exit codes of verify ----------------------------------------------------------------
+
+
+def test_verify_passes_for_an_unchanged_server(recorded: Path) -> None:
+    result = run("verify", "--strict", "-c", recorded, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "No drift" in result.output
+
+
+def test_verify_fails_for_a_drifted_server(recorded: Path) -> None:
+    result = run("verify", "-c", recorded, "--env", "DRIFTED=1", *SERVER)
+    assert result.exit_code == 1, result.output
+    for text in ("BREAKING", "required parameter added", "no longer", "FAILED  2 breaking"):
+        assert text in result.output
+
+
+def test_verify_over_http_and_sse(
+    recorded: Path, http_server_url: str, sse_server_url: str
+) -> None:
+    # The transport of a URL is worked out from its path.
+    for url in (http_server_url, sse_server_url):
+        result = run("verify", "-c", recorded, "-H", "X-Test: 1", url)
+        assert result.exit_code == 0, result.output
+
+
+def test_warnings_fail_only_when_strict(tmp_path: Path) -> None:
+    before = _write(tmp_path / "before.json", tool(description="Returns one two three four."))
+    after = _write(tmp_path / "after.json", tool(description="Returns one two three five."))
+    verify = ("verify", "-c", before)
+    mock = (MCP_DRIFT, "mock", after)
+    assert run(*verify, *mock).exit_code == 0
+    assert run(*verify, "--strict", *mock).exit_code == 1
+    assert run(*verify, "--strict", "--description-threshold", "0.9", *mock).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (("verify", "-c", "missing.json", "server"), "cannot read missing.json"),
+        (("record", "no-such-command"), "no-such-command"),
+        (("record", sys.executable, "-c", "pass"), "onnection closed"),
+        (("record", "http://127.0.0.1:9/mcp"), "cannot record http://127.0.0.1:9/mcp"),
+        (("mock", "missing.json"), "cannot read missing.json"),
+    ],
+)
+def test_exit_code_2_when_the_command_cannot_do_its_job(
+    arguments: tuple[str, ...],
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run(*arguments)
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("verify",),
+        ("record", "http://host.test/mcp", "-o", "after-the-url.json"),
+        ("record", "--header", "no colon", "http://host.test/mcp"),
+        ("record", "--header", "X-Test: 1", "python"),
+        ("record", "--transport", "sse", "python"),
+        ("record", "--env", "A=1", "http://host.test/mcp"),
+        ("record", "--env", "NOT_IN_THE_ENVIRONMENT", "python"),
+        ("record", "--env", "=1", "python"),
+        ("record", "--timeout", "0", "python"),
+        ("verify", "--description-threshold", "2", "python"),
+        ("mock", "--port", "0"),
+    ],
+)
+def test_usage_errors(arguments: tuple[str, ...]) -> None:
+    assert run(*arguments).exit_code == 2
+
+
+def test_header_errors_do_not_repeat_the_value() -> None:
+    result = run("record", "--header", "do-not-show", "http://host.test/mcp")
+    assert result.exit_code == 2
+    assert "do-not-show" not in result.output
+
+
+def test_version() -> None:
+    result = run("--version")
+    assert result.exit_code == 0
+    assert result.output.startswith("mcp-drift ")
+
+
+# -- record ------------------------------------------------------------------------------
+
+
+def test_record_with_a_seed_file(tmp_path: Path) -> None:
+    seed, output = tmp_path / "seed.yaml", tmp_path / "new" / "contract.json"
+    seed.write_text(
+        "calls:\n  - tool: forecast\n    arguments: {city: Oslo, day: 2026-01-15}\n  - tool: fail\n"
+    )
+    result = run("record", "-o", output, "--seed", seed, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "2 sample calls" in result.output
+    assert "1 sample call(s) returned an error, recorded as is: fail" in result.output
+    assert [sample.tool for sample in load_contract(output).samples] == ["forecast", "fail"]
+
+    result = run("record", "-o", output, *SERVER)
+    assert "Dropped 2 sample call(s) from the previous file" in result.output
+    assert load_contract(output).samples == []
+
+
+def test_record_passes_on_named_environment_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PASSED_ON", "from-outside")
+    seed, output = tmp_path / "seed.yaml", tmp_path / "contract.json"
+    seed.write_text("calls: [{tool: read_env, arguments: {name: PASSED_ON}}]")
+    result = run("record", "-o", output, "-s", seed, "-e", "PASSED_ON", *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "from-outside" in str(load_contract(output).samples[0].response.content)
+
+
+def test_record_accepts_a_command_line_in_one_argument(tmp_path: Path) -> None:
+    output = tmp_path / "contract.json"
+    result = run("record", "-o", output, f'"{SERVER[0]}" "{SERVER[1]}"')
+    assert result.exit_code == 0, result.output
+
+
+def test_failed_record_leaves_the_old_file_alone(tmp_path: Path) -> None:
+    path = _write(tmp_path / "contract.json", tool())
+    before = path.read_bytes()
+    assert run("record", "-o", path, sys.executable, "-c", "pass").exit_code == 2
+    assert path.read_bytes() == before
+
+
+def test_invalid_seed_file(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.yaml"
+    seed.write_text("calls: [{tol: forecast}]")
+    result = run("record", "-o", tmp_path / "out.json", "--seed", seed, *SERVER)
+    assert result.exit_code == 2
+    assert "calls.0.tool: Field required" in result.output
+
+
+# -- output ------------------------------------------------------------------------------
+
+
+def test_hostile_text_cannot_control_the_terminal(tmp_path: Path) -> None:
+    text = "x " * 300
+    before = _write(tmp_path / "before.json", tool(description=f"{text}end"))
+    hostile = f"{text}end \x1b[31mINJECTED [bold]markup[/bold]\x1b]0;title\x07 \u200b"
+    after = _write(tmp_path / "after.json", tool(description=hostile), tool("[red]name\x1b[2J"))
+    result = run("verify", "-c", before, MCP_DRIFT, "mock", after)
+    assert result.exit_code == 0, result.output
+    assert not {"\x1b", "\x07", "\u200b"} & set(result.stdout)
+    # The markup is shown and not applied, and the edit at the far end was not cut off.
+    assert "[red]name" in result.stdout
+    assert "INJECTED" in result.stdout
+
+
+def test_cropping_keeps_the_difference() -> None:
+    start, end = "a" * 500, "b" * 500
+    before, after = _crop_to_difference(start + end, f"{start}EDIT{end}")
+    assert "EDIT" in after
+    assert after.startswith("…")
+    assert after.endswith("…")
+    assert max(len(before), len(after)) < 100
+    assert _crop_to_difference("short", "text") == ("short", "text")
+
+
+def test_cropping_when_one_text_continues_the_other() -> None:
+    before, after = _crop_to_difference("a" * 300, "a" * 300 + "EDIT")
+    assert after.endswith("EDIT")
+    assert len(before) < len(after) < 100
+
+
+def test_mock_keeps_stdout_for_the_protocol() -> None:
+    # With no client, stdin ends at once and the server stops without having said anything.
+    process = subprocess.run(
+        [MCP_DRIFT, "mock", str(EXAMPLE)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert (process.returncode, process.stdout) == (0, b"")
