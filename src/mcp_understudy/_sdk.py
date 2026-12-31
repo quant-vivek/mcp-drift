@@ -27,6 +27,7 @@ IS_V2: Final = int(SDK_VERSION.partition(".")[0]) >= 2
 
 INVALID_PARAMS: Final = -32602
 METHOD_NOT_FOUND: Final = -32601
+INTERNAL_ERROR: Final = -32603
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
@@ -56,6 +57,14 @@ def protocol_error(code: int, message: str) -> Exception:
 def error_code(error: Exception) -> int | None:
     code = getattr(getattr(error, "error", None), "code", None)
     return code if isinstance(code, int) else None
+
+
+def is_connection_closed(error: Exception) -> bool:
+    """Whether the SDK raised this because the server is gone, and not because it answered.
+
+    The code alone does not tell, since servers may use it for errors of their own.
+    """
+    return error_code(error) == -32000 and str(error) == "Connection closed"
 
 
 # --------------------------------------------------------------------------------------

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
 import yaml
@@ -24,7 +24,7 @@ from mcp_understudy.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from pydantic import JsonValue
@@ -35,9 +35,26 @@ DEFAULT_TIMEOUT: Final = 60.0
 # A server that never stops handing out cursors would otherwise keep us here forever.
 _MAX_PAGES: Final = 1000
 
+_T = TypeVar("_T")
+
 
 class RecordError(RuntimeError):
     """The server could not be reached, or did not behave like an MCP server."""
+
+
+class _CallError(RecordError):
+    """One tool call got no usable answer, from a server that is otherwise fine."""
+
+
+@dataclass(frozen=True, slots=True)
+class CallFailure:
+    """A replayed call that got no result at all, not even one that reports an error."""
+
+    message: str
+
+
+ReplayOutcome: TypeAlias = ToolResponse | CallFailure | None
+"""What a sample call gave this time. ``None`` if the server no longer has the tool."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +104,39 @@ async def record_contract(
         RecordError: The server could not be reached, broke the protocol, or has no tool with
             the name used in one of the calls.
     """
+    return await _with_connection(target, timeout, lambda server: _record(server, calls))
+
+
+async def replay_contract(
+    target: Target, baseline: Contract, *, timeout: float = DEFAULT_TIMEOUT
+) -> tuple[Contract, list[ReplayOutcome]]:
+    """Snapshot what a server declares, and execute the sample calls of a contract again.
+
+    The calls are really executed, in order. The outcomes are in the order of the samples. A call
+    that fails does not stop the others.
+
+    Raises:
+        RecordError: The server could not be reached, went away, or broke the protocol in
+            anything other than its answer to a call.
+    """
+
+    async def replay(connection: _sdk.Connection) -> tuple[Contract, list[ReplayOutcome]]:
+        current = await _record(connection, ())
+        tools = {tool.name for tool in current.tools}
+        return current, await _replay(connection, baseline.samples, tools)
+
+    return await _with_connection(target, timeout, replay)
+
+
+async def _with_connection(
+    target: Target, timeout: float, action: Callable[[_sdk.Connection], Awaitable[_T]]
+) -> _T:
+    """Connect, run the action, and turn whatever goes wrong into a ``RecordError``."""
     try:
         async with _sdk.connect(
             _transport(target, timeout), timeout=timeout, client_version=version("mcp-understudy")
         ) as connection:
-            return await _record(connection, calls)
+            return await action(connection)
     except Exception as error:
         cause = _root_cause(error)
         if isinstance(cause, RecordError):
@@ -202,15 +247,36 @@ async def _list_all(connection: _sdk.Connection, method: str, key: str) -> list[
         seen.add(cursor)
 
 
+async def _replay(
+    connection: _sdk.Connection, samples: Sequence[SampleCall], tools: Collection[str]
+) -> list[ReplayOutcome]:
+    outcomes: list[ReplayOutcome] = []
+    if any(sample.tool in tools for sample in samples):
+        await connection.list_tools_for_calling()
+    for sample in samples:
+        if sample.tool not in tools:
+            outcomes.append(None)
+            continue
+        try:
+            outcomes.append((await _record_call(connection, sample)).response)
+        except _CallError as error:
+            outcomes.append(CallFailure(str(error.__cause__ or error)))
+        except ValidationError as error:
+            outcomes.append(CallFailure(f"unexpected answer:\n{describe_validation_error(error)}"))
+    return outcomes
+
+
 async def _record_call(connection: _sdk.Connection, call: ToolCall) -> SampleCall:
     try:
         result = await connection.request(
             "tools/call", {"name": call.tool, "arguments": call.arguments}
         )
     except _sdk.ProtocolError as error:
-        raise RecordError(f"calling {call.tool} failed: {error}") from error
+        # Nothing more can be learned from a server that is gone, so that ends a replay as well.
+        kind = RecordError if _sdk.is_connection_closed(error) else _CallError
+        raise kind(f"calling {call.tool} failed: {error}") from error
     if result.get("resultType", "complete") != "complete":
-        raise RecordError(f"{call.tool} asked for user input, which a recording cannot give")
+        raise _CallError(f"{call.tool} asked for user input, which a recording cannot give")
     response = ToolResponse.model_validate(
         {
             "content": result.get("content", []),

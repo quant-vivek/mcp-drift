@@ -26,9 +26,13 @@ STDIO_MOCK = StdioTarget(MCP_UNDERSTUDY, ("mock", str(EXAMPLE)))
 
 
 @asynccontextmanager
-async def _client() -> AsyncIterator[_sdk.Connection]:
-    """A client connected to the example contract, mocked over stdio."""
-    transport = _sdk.stdio_transport(MCP_UNDERSTUDY, ["mock", str(EXAMPLE)], {}, None)
+async def _client(*options: str, url: str | None = None) -> AsyncIterator[_sdk.Connection]:
+    """A client connected to the example contract, mocked over stdio unless a URL is given."""
+    transport = (
+        _sdk.http_transport(url, {})
+        if url
+        else _sdk.stdio_transport(MCP_UNDERSTUDY, ["mock", *options, str(EXAMPLE)], {}, None)
+    )
     async with _sdk.connect(transport, timeout=30, client_version="test") as connection:
         yield connection
 
@@ -91,6 +95,7 @@ async def test_tool_calls() -> None:
         assert "$.days: 100 is greater than the maximum" in invalid["content"][0]["text"]
 
 
+@pytest.mark.parametrize("options", [(), ("--strict",)], ids=["default", "strict"])
 @pytest.mark.parametrize(
     ("method", "params", "message"),
     [
@@ -100,8 +105,10 @@ async def test_tool_calls() -> None:
         ("prompts/get", {"name": "plan_trip", "arguments": {}}, "Missing required arguments: city"),
     ],
 )
-async def test_invalid_requests(method: str, params: dict[str, Any], message: str) -> None:
-    async with _client() as connection:
+async def test_invalid_requests(
+    method: str, params: dict[str, Any], message: str, options: tuple[str, ...]
+) -> None:
+    async with _client(*options) as connection:
         with pytest.raises(_sdk.ProtocolError, match=message) as caught:
             await connection.request(method, params)
     assert _sdk.error_code(caught.value) == _sdk.INVALID_PARAMS
@@ -120,6 +127,39 @@ async def test_resources_and_prompts_get_placeholders() -> None:
         assert "Oslo" in prompt["messages"][0]["content"]["text"]
 
 
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_strict_mode_makes_nothing_up(transport: str, strict_http_mock_url: str) -> None:
+    url = strict_http_mock_url if transport == "http" else None
+    async with _client("--strict", url=url) as connection:
+        golden = await _call(connection, "get_forecast", city="London", days=2)
+        assert golden["structuredContent"]["location"] == "London, GB"
+
+        recorded_failure = await _call(connection, "get_forecast", city="Atlantis")
+        assert "no response was recorded" not in recorded_failure["content"][0]["text"]
+
+        invalid = await _call(connection, "get_forecast", city="Oslo", days=100)
+        assert "$.days: 100 is greater than the maximum" in invalid["content"][0]["text"]
+
+        for name in ("get_forecast", "save_favourite"):  # With an output schema and without.
+            unrecorded = await _call(connection, name, city="Oslo")
+            assert unrecorded["isError"] is True
+            assert "structuredContent" not in unrecorded
+            assert SYNTHETIC_KEY not in unrecorded.get("_meta", {})
+            text = unrecorded["content"][0]["text"]
+            assert f"no response was recorded for {name} with these arguments" in text
+            assert "Add the call to a seed file and record again" in text
+
+        requests: list[tuple[str, dict[str, Any], str]] = [
+            ("resources/read", {"uri": "weather://units"}, "contents of weather://units"),
+            ("resources/read", {"uri": "weather://stations/42"}, "weather://stations/42"),
+            ("prompts/get", {"name": "plan_trip", "arguments": {"city": "Oslo"}}, "plan_trip"),
+        ]
+        for method, params, subject in requests:
+            with pytest.raises(_sdk.ProtocolError, match=f"{subject} .*never recorded") as caught:
+                await connection.request(method, params)
+            assert _sdk.error_code(caught.value) == _sdk.INTERNAL_ERROR
+
+
 def test_http_rejects_requests_addressed_to_another_host(http_mock_url: str) -> None:
     address = urlsplit(http_mock_url)
     connection = HTTPConnection(address.netloc, timeout=10)
@@ -133,8 +173,8 @@ def test_http_rejects_requests_addressed_to_another_host(http_mock_url: str) -> 
 # -- contracts that are hard to serve ----------------------------------------------------
 
 
-async def _respond(declared: dict[str, Any], **arguments: Any) -> Any:
-    server = MockServer(contract(tools=[declared]))
+async def _respond(declared: dict[str, Any], *, strict: bool = False, **arguments: Any) -> Any:
+    server = MockServer(contract(tools=[declared]), strict=strict)
     return await server._call_tool({"name": declared["name"], "arguments": arguments})
 
 
@@ -142,6 +182,15 @@ async def test_output_that_cannot_be_made_up_is_an_error() -> None:
     result = await _respond(tool(outputSchema=obj("x", x={**STRING, "pattern": "^z$"})))
     assert _sdk._dump(result)["isError"] is True
     assert "Record a sample call" in result.content[0].text
+
+
+async def test_strict_mode_logs_the_call_and_never_tries_to_make_up_output(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    declared = tool(outputSchema=obj("x", x={**STRING, "pattern": "^z$"}))
+    result = await _respond(declared, strict=True, city="Oslo")
+    assert "no response was recorded for t" in result.content[0].text
+    assert 'tool t: no recorded response for {"city": "Oslo"}, returning an error' in caplog.text
 
 
 async def test_unusable_input_schema_does_not_block_the_tool() -> None:

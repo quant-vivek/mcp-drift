@@ -60,10 +60,23 @@ def sse_server_url() -> Iterator[str]:
         yield f"http://127.0.0.1:{port}/sse"
 
 
+@contextmanager
+def _http_mock(*options: str) -> Iterator[str]:
+    port = _free_port()
+    command = [MCP_UNDERSTUDY, "mock", str(EXAMPLE), "--transport", "http", "--port", str(port)]
+    with _listening([*command, *options], port):
+        yield f"http://127.0.0.1:{port}/mcp"
+
+
 @pytest.fixture(scope="session")
 def http_mock_url() -> Iterator[str]:
     """The example contract, served by ``mcp-understudy mock --transport http``."""
-    port = _free_port()
-    command = [MCP_UNDERSTUDY, "mock", str(EXAMPLE), "--transport", "http", "--port", str(port)]
-    with _listening(command, port):
-        yield f"http://127.0.0.1:{port}/mcp"
+    with _http_mock() as url:
+        yield url
+
+
+@pytest.fixture(scope="session")
+def strict_http_mock_url() -> Iterator[str]:
+    """Like ``http_mock_url``, with ``--strict``."""
+    with _http_mock("--strict") as url:
+        yield url

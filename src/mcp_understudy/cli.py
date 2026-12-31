@@ -43,12 +43,15 @@ from mcp_understudy.recorder import (
     Target,
     load_calls,
     record_contract,
+    replay_contract,
 )
+from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
+    from mcp_understudy.recorder import ReplayOutcome
 
 EXIT_ERROR: Final = 2
 
@@ -207,6 +210,14 @@ def verify(
             help="Report changed descriptions as info up to this drift score, from 0 to 1.",
         ),
     ] = 0.0,
+    replay: Annotated[
+        bool,
+        typer.Option(
+            "--replay",
+            help="Also repeat the recorded sample calls, and compare the shape of the results. "
+            "They really run, side effects included.",
+        ),
+    ] = False,
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the result as JSON instead of a table.")
     ] = False,
@@ -219,11 +230,18 @@ def verify(
     server = _parse_target(target, env or [], header or [], transport)
     try:
         baseline = load_contract(contract)
-        current = asyncio.run(record_contract(server, timeout=timeout))
+        outcomes: list[ReplayOutcome] = []
+        if replay:
+            current, outcomes = asyncio.run(replay_contract(server, baseline, timeout=timeout))
+        else:
+            current = asyncio.run(record_contract(server, timeout=timeout))
     except (ContractError, RecordError) as error:
         _fail(error)
 
     report = diff_contracts(baseline, current, description_threshold=description_threshold)
+    if replay:
+        _print_replayed(outcomes)
+        report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
     if as_json:
         typer.echo(_report_json(report, exit_code=exit_code))
@@ -247,6 +265,12 @@ def mock(
     port: Annotated[
         int, typer.Option("--port", "-p", min=1, max=65535, help="Port to listen on, for HTTP.")
     ] = 8000,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Answer what was not recorded with an error, not made-up data."
+        ),
+    ] = False,
 ) -> None:
     """Serve a contract file as a local MCP server, without the real one."""
     # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
@@ -256,12 +280,12 @@ def mock(
     try:
         loaded = load_contract(contract)
         if transport is ServerTransport.STDIO:
-            asyncio.run(serve_stdio(loaded))
+            asyncio.run(serve_stdio(loaded, strict=strict))
         else:
             address = f"[{host}]" if ":" in host else host
             message = f"Serving {_summary(loaded)} at http://{address}:{port}{HTTP_PATH}"
             _console(stderr=True).print(Text(message), soft_wrap=True)
-            asyncio.run(serve_http(loaded, host=host, port=port))
+            asyncio.run(serve_http(loaded, host=host, port=port, strict=strict))
     except (ContractError, MockError) as error:
         _fail(error)
 
@@ -367,6 +391,20 @@ def _report_json(report: DriftReport, *, exit_code: int) -> str:
     # Python leaves DEL as it is. "##" starts a command in the logs of some CI systems, even in
     # the middle of a line. Both can only occur inside strings, where escapes are allowed.
     return text.replace("\x7f", "\\u007f").replace("##", "#\\u0023")
+
+
+def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
+    """Say how many sample calls were made, on stderr to keep stdout for the report."""
+    replayed = sum(outcome is not None for outcome in outcomes)
+    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+    if not outcomes:
+        message = (
+            "Nothing was replayed: the contract has no sample calls. Use record --seed to add some."
+        )
+    elif replayed < len(outcomes):
+        message += " The server no longer has the tools of the others."
+    style = "none" if outcomes and replayed == len(outcomes) else "yellow"
+    _console(stderr=True).print(Text(message, style=style), soft_wrap=True)
 
 
 def _print_report(report: DriftReport, *, failed: bool) -> None:

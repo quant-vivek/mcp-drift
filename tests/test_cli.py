@@ -209,6 +209,65 @@ def test_json_is_harmless_and_lossless_for_hostile_text() -> None:
     assert shown["after"] == "NaN"  # JSON has no such number.
 
 
+# -- verify --replay ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_forecasts(tmp_path: Path) -> Path:
+    """A contract with two recorded calls to one tool."""
+    seed, output = tmp_path / "seed.yaml", tmp_path / "sampled.json"
+    seed.write_text(
+        "calls:\n  - {tool: forecast, arguments: {city: Oslo}}\n"
+        "  - {tool: forecast, arguments: {city: Bergen}}\n"
+    )
+    result = run("record", "-o", output, "--seed", seed, *SERVER)
+    assert result.exit_code == 0, result.output
+    return output
+
+
+def test_replay_of_an_unchanged_server(two_forecasts: Path) -> None:
+    result = run("verify", "--replay", "--strict", "-c", two_forecasts, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Replayed 2 of 2 sample calls" in result.output
+    assert "No drift" in result.output
+
+
+def test_replay_finds_a_changed_result(two_forecasts: Path, tmp_path: Path) -> None:
+    changed = tmp_path / "changed.json"
+    text = two_forecasts.read_text()
+    arguments, response = '"city": "Bergen"\n', '"city": "Bergen",\n'
+    assert text.count(arguments) == text.count(response) == 1
+    changed.write_text(text.replace(response, ""))
+    verify = ("verify", "-c", two_forecasts)
+    mock = (MCP_UNDERSTUDY, "mock", changed)
+    # Only running the calls shows it, and that has to be asked for.
+    assert run(*verify, *mock).exit_code == 0
+    result = run(*verify, "--replay", *mock)
+    assert result.exit_code == 1, result.output
+    assert "samples[1]" in result.output
+    assert "samples[0]" not in result.output
+    assert "Bergen" not in result.output
+
+
+def test_replay_skips_tools_that_are_gone(two_forecasts: Path, tmp_path: Path) -> None:
+    other = _write(tmp_path / "other.json", tool("other"))
+    result = run("verify", "--replay", "-c", two_forecasts, MCP_UNDERSTUDY, "mock", other)
+    assert result.exit_code == 1, result.output
+    assert "Replayed 0 of 2 sample calls" in result.output
+    assert "tool removed" in result.output
+
+
+def test_replay_without_samples_says_so(recorded: Path) -> None:
+    result = run("verify", "--replay", "-c", recorded, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Nothing was replayed" in result.output
+
+
+def test_replay_of_an_unreachable_server(two_forecasts: Path) -> None:
+    result = run("verify", "--replay", "-c", two_forecasts, sys.executable, "-c", "pass")
+    assert result.exit_code == 2, result.output
+
+
 # -- record ------------------------------------------------------------------------------
 
 
@@ -290,6 +349,16 @@ def test_cropping_when_one_text_continues_the_other() -> None:
     before, after = _crop_to_difference("a" * 300, "a" * 300 + "EDIT")
     assert after.endswith("EDIT")
     assert len(before) < len(after) < 100
+
+
+def test_mock_strict_refuses_unrecorded_calls(tmp_path: Path) -> None:
+    seed, output = tmp_path / "seed.yaml", tmp_path / "contract.json"
+    seed.write_text("calls: [{tool: get_forecast, arguments: {city: Oslo}}]")
+    mock = (MCP_UNDERSTUDY, "mock", EXAMPLE)
+    for options, is_error in (((), False), (("--strict",), True)):
+        result = run("record", "-o", output, "--seed", seed, *mock, *options)
+        assert result.exit_code == 0, result.output
+        assert load_contract(output).samples[0].response.is_error is is_error
 
 
 def test_mock_keeps_stdout_for_the_protocol() -> None:

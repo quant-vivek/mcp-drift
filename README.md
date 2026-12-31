@@ -95,6 +95,15 @@ mcp-understudy mock mcp-understudy.json --transport http --port 8000
   `"mcp-understudy/synthetic": true` in its `_meta`, and the mock logs it to stderr.
 - A call with invalid arguments gets an error, as it would from a real server.
 
+A made-up response can let a test pass that should not. With `--strict`, the mock makes nothing up:
+
+```bash
+mcp-understudy mock --strict mcp-understudy.json
+```
+
+A valid call that was not recorded then gets a tool error, which names the tool and asks you to add
+the call to a [seed file](#seed-files) and record again. The mock logs it to stderr too.
+
 The repository has a contract to try this with:
 [`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-understudy/blob/main/examples/weather.drift.json).
 
@@ -127,6 +136,36 @@ FAILED  3 breaking, 1 warning, 0 info
 | 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
 | 1 | The server has drifted. |
 | 2 | The comparison could not be made: the server is down, the contract is missing, or an option is wrong. |
+
+#### Replaying sample calls
+
+By default `verify` compares only what the server declares, and calls no tools. A tool can also
+start to return something else behind the same declaration. To catch that, add `--replay`:
+
+```bash
+mcp-understudy verify --replay python server.py
+```
+
+**The calls really run.** This repeats every sample call in the contract against the live server,
+side effects included. Use it only if each call in your [seed file](#seed-files) is safe to repeat.
+Without sample calls in the contract nothing is replayed, and `verify` says so.
+
+The results are compared by shape and not by value. Another number, a new timestamp or a longer list
+is not drift.
+
+| Severity | Changes in a result |
+| --- | --- |
+| **BREAKING** | A call that worked now fails, or gets no usable answer, such as a protocol error or a timeout.<br>The structured content or a field is gone.<br>A value has another JSON type. Whole numbers and decimals are the same type. |
+| **WARNING** | A new field, or structured content where there was none.<br>A call that used to fail now works.<br>Other kinds of content blocks, such as an image in place of text.<br>A type (often `null`) or a missing field that the recorded output schema explicitly allows, since one sample proves little. |
+
+- `samples[1].structuredContent.high` is the field `high` in the result of the second sample call in
+  the contract: the numbers start at 0.
+- The items of a list are compared as a group. A field counts as gone if all items used to have it
+  and now some do not.
+- Text is compared if the recorded result has no structured content, and the text is a JSON object or
+  list both times.
+- The report shows types and field names but no values. It does show the error message of a call that
+  fails, with the longer arguments of that call cut out.
 
 ## What counts as drift
 
@@ -167,7 +206,8 @@ calls:
     arguments: {city: Paris}
 ```
 
-- **The calls really run**, in this order. Leave out anything with side effects you do not want.
+- **The calls really run**, in this order, and again with each `verify --replay`. Leave out anything
+  with side effects you do not want.
 - Choose calls that always give the same answer, or the contract changes with every recording.
 - Responses are saved as they are. Check them for private data before you commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
@@ -348,14 +388,20 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+To repeat the sample calls as well, use `replay_contract` from `mcp_understudy.recorder` and
+`diff_replay` from `mcp_understudy.replay`.
+
 `mcp_understudy.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI app.
+Each accepts `strict=True`.
 
 ## Limits
 
-- `verify` compares what the server *declares*. It does not repeat the sample calls, so it does not
-  notice a tool that behaves differently behind the same declaration.
+- Without `--replay`, `verify` compares only what the server *declares*. It does not notice a tool
+  that behaves differently behind the same declaration.
+- `--replay` sees only the calls you recorded, and only the shape of their results. It does not
+  notice wrong values, reworded text, or a changed item in a list that is empty in either result.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns
-  marked placeholders for those.
+  marked placeholders for those, or an error with `--strict`.
 - The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
   a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as
