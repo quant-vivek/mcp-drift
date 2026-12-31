@@ -1,6 +1,6 @@
 name: Release
 
-# Publishing a GitHub release for a tag such as v0.1.0 uploads that version to PyPI.
+# Publishing a GitHub release for a tag such as mcp-drift-check-v0.1.1 uploads it to PyPI.
 on:
   release:
     types: [published]
@@ -31,7 +31,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [ ! -f "dist/mcp_drift_check-${TAG#v}.tar.gz" ]; then
+          if [ ! -f "dist/mcp_drift_check-${TAG#mcp-drift-check-v}.tar.gz" ]; then
             echo "::error::The release tag does not match __version__. Built: $(ls dist)"
             exit 1
           fi

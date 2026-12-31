@@ -211,6 +211,13 @@ def test_cropping_when_one_text_continues_the_other() -> None:
     assert len(before) < len(after) < 100
 
 
+def test_every_command_mentions_the_new_name_on_stderr(recorded: Path) -> None:
+    result = run("verify", "-c", recorded, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "mcp-drift-check is now mcp-understudy" in result.stderr
+    assert "mcp-understudy" not in result.stdout
+
+
 def test_mock_keeps_stdout_for_the_protocol() -> None:
     # With no client, stdin ends at once and the server stops without having said anything.
     process = subprocess.run(

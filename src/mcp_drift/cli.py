@@ -142,6 +142,8 @@ def main(
     ] = False,
 ) -> None:
     """Contract testing, schema-drift detection and offline mocking for MCP servers."""
+    # On stderr, because stdout can carry the protocol or be read by a script.
+    typer.echo("mcp-drift-check is now mcp-understudy: pip install mcp-understudy", err=True)
 
 
 @app.command(context_settings=_TARGET_LAST)

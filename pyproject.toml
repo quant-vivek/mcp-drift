@@ -6,13 +6,13 @@ build-backend = "hatchling.build"
 # PyPI does not allow "mcp-drift", because of the existing project "mcpdrift".
 name = "mcp-drift-check"
 dynamic = ["version"]
-description = "Contract testing, schema-drift detection and offline mocking for Model Context Protocol (MCP) servers."
+description = "Renamed to mcp-understudy. Please install that package instead."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 keywords = ["mcp", "model-context-protocol", "contract-testing", "schema-drift", "mocking", "ai-agents", "langgraph"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 7 - Inactive",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
@@ -41,9 +41,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/quant-vivek/mcp-drift"
-Issues = "https://github.com/quant-vivek/mcp-drift/issues"
-Changelog = "https://github.com/quant-vivek/mcp-drift/releases"
+Homepage = "https://github.com/quant-vivek/mcp-understudy"
+Issues = "https://github.com/quant-vivek/mcp-understudy/issues"
+Changelog = "https://github.com/quant-vivek/mcp-understudy/releases"
 
 [project.scripts]
 mcp-drift = "mcp_drift.cli:app"
