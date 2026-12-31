@@ -128,7 +128,7 @@ TimeoutOption = Annotated[
 
 def _print_version(requested: bool) -> None:
     if requested:
-        typer.echo(f"mcp-drift {version('mcp-drift')} (mcp {version('mcp')})")
+        typer.echo(f"mcp-drift {version('mcp-drift-check')} (mcp {version('mcp')})")
         raise typer.Exit
 
 

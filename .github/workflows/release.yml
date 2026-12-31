@@ -31,7 +31,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [ ! -f "dist/mcp_drift-${TAG#v}.tar.gz" ]; then
+          if [ ! -f "dist/mcp_drift_check-${TAG#v}.tar.gz" ]; then
             echo "::error::The release tag does not match __version__. Built: $(ls dist)"
             exit 1
           fi
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/project/mcp-drift/
+      url: https://pypi.org/project/mcp-drift-check/
     permissions:
       # Proves to PyPI which workflow is asking, so that no token has to be stored. Only this
       # job has it, and this job runs none of the project's own code.
