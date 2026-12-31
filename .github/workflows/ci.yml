@@ -148,7 +148,8 @@ jobs:
           strict: true
       - name: Change the contract
         shell: bash
-        run: sed 's/"type": "integer"/"type": "string"/' examples/weather.drift.json > drifted.json
+        run: |
+          sed 's/"type": "integer"/"type": "string"/' examples/weather.drift.json > drifted.json
       - name: Check the example against a contract that differs
         id: drifted
         continue-on-error: true
