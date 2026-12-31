@@ -39,6 +39,11 @@ dependencies = [
     "uvicorn>=0.31.1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/quant-vivek/mcp-drift"
+Issues = "https://github.com/quant-vivek/mcp-drift/issues"
+Changelog = "https://github.com/quant-vivek/mcp-drift/releases"
+
 [project.scripts]
 mcp-drift = "mcp_drift.cli:app"
 

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -109,6 +110,8 @@ jobs:
           activate-environment: true
           enable-cache: false
       - run: uv build
+      - name: Check that PyPI will accept and render the package page
+        run: uvx twine check --strict dist/*
       - name: Install the wheel into a clean environment
         run: uv pip install dist/*.whl
       - run: mcp-drift --version

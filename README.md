@@ -3,7 +3,7 @@
 [![CI](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/mcp-drift)](https://pypi.org/project/mcp-drift/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/mcp-drift/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/quant-vivek/mcp-drift/blob/main/LICENSE)
 
 Contract tests for the MCP servers your agent depends on.
 
@@ -120,7 +120,7 @@ mcp-drift mock mcp-drift.json --transport http --port 8000
 - A call with invalid arguments gets an error, as it would from a real server.
 
 The repository has a contract to try this with:
-[`examples/weather.drift.json`](examples/weather.drift.json).
+[`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-drift/blob/main/examples/weather.drift.json).
 
 ## What counts as drift
 
@@ -322,6 +322,14 @@ uv run --no-sync mypy
 
 To test against version 1 of the SDK, add `"mcp<2"` to the install command. CI runs both.
 
+### Releasing
+
+1. Set `__version__` in `src/mcp_drift/__init__.py` and merge that to `main`.
+2. Publish a GitHub release with a new tag for that version, such as `v0.1.0`.
+
+The [release workflow](https://github.com/quant-vivek/mcp-drift/blob/main/.github/workflows/release.yml)
+then runs CI, checks that the tag matches the version, and uploads the package to PyPI.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/quant-vivek/mcp-drift/blob/main/LICENSE)
