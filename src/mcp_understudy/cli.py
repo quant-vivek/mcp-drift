@@ -42,12 +42,15 @@ from mcp_understudy.recorder import (
     Target,
     load_calls,
     record_contract,
+    replay_contract,
 )
+from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
+    from mcp_understudy.recorder import ReplayOutcome
 
 EXIT_ERROR: Final = 2
 
@@ -203,6 +206,14 @@ def verify(
             help="Report changed descriptions as info up to this drift score, from 0 to 1.",
         ),
     ] = 0.0,
+    replay: Annotated[
+        bool,
+        typer.Option(
+            "--replay",
+            help="Also repeat the recorded sample calls, and compare the shape of the results. "
+            "They really run, side effects included.",
+        ),
+    ] = False,
     env: EnvOption = None,
     header: HeaderOption = None,
     transport: TransportOption = ClientTransport.AUTO,
@@ -212,11 +223,18 @@ def verify(
     server = _parse_target(target, env or [], header or [], transport)
     try:
         baseline = load_contract(contract)
-        current = asyncio.run(record_contract(server, timeout=timeout))
+        outcomes: list[ReplayOutcome] = []
+        if replay:
+            current, outcomes = asyncio.run(replay_contract(server, baseline, timeout=timeout))
+        else:
+            current = asyncio.run(record_contract(server, timeout=timeout))
     except (ContractError, RecordError) as error:
         _fail(error)
 
     report = diff_contracts(baseline, current, description_threshold=description_threshold)
+    if replay:
+        _print_replayed(outcomes)
+        report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
     _print_report(report, failed=exit_code != 0)
     raise typer.Exit(exit_code)
@@ -346,6 +364,20 @@ def _summary(contract: Contract) -> str:
         if count or noun == "tool"
     ]
     return f"{escape_invisible(contract.server.name)} ({', '.join(parts)})"
+
+
+def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
+    """Say how many sample calls were made, on stderr to keep stdout for the report."""
+    replayed = sum(outcome is not None for outcome in outcomes)
+    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+    if not outcomes:
+        message = (
+            "Nothing was replayed: the contract has no sample calls. Use record --seed to add some."
+        )
+    elif replayed < len(outcomes):
+        message += " The server no longer has the tools of the others."
+    style = "none" if outcomes and replayed == len(outcomes) else "yellow"
+    _console(stderr=True).print(Text(message, style=style), soft_wrap=True)
 
 
 def _print_report(report: DriftReport, *, failed: bool) -> None:
