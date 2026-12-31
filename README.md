@@ -303,6 +303,7 @@ The step fails exactly when `verify` would, and the job summary shows the change
 | `target` | The server: a URL, or the command that starts it. Required. |
 | `contract` | The contract file. Default: `mcp-understudy.json`. |
 | `strict` | `true` to fail on warnings too. Default: `false`. |
+| `replay` | `true` to also [repeat the recorded sample calls](#replaying-sample-calls). They really run, side effects included. Default: `false`. |
 | `description-threshold` | See [Changed descriptions](#changed-descriptions). Default: `0`. |
 | `headers` | HTTP headers for a URL, one `Name: value` per line. Take credentials from secrets: GitHub shows inputs in the log and masks only secrets. |
 | `env` | Names of environment variables to pass on to a server started by command. Set their values with `env:` on the step. |
@@ -400,6 +401,9 @@ Each accepts `strict=True`.
   that behaves differently behind the same declaration.
 - `--replay` sees only the calls you recorded, and only the shape of their results. It does not
   notice wrong values, reworded text, or a changed item in a list that is empty in either result.
+- With `--replay`, a tool that returns an object keyed by changing values, such as ids, is reported
+  as breaking unless its output schema describes the values with a schema in `additionalProperties`
+  (`true` is not enough). The keys appear in the report either way.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns
   marked placeholders for those, or an error with `--strict`.
 - The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record

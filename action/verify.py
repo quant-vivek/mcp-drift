@@ -78,11 +78,12 @@ def _command() -> list[str]:
     command = [str(Path(sys.executable).with_name("mcp-understudy")), "verify", "--json"]
     if contract := _input("contract"):
         command.append(f"--contract={contract}")
-    strict = _input("strict").lower()
-    if strict not in ("true", "false", ""):
-        raise ValueError("the input 'strict' must be true or false")
-    if strict == "true":
-        command.append("--strict")
+    for name in ("strict", "replay"):
+        value = _input(name).lower()
+        if value not in ("true", "false", ""):
+            raise ValueError(f"the input '{name}' must be true or false")
+        if value == "true":
+            command.append(f"--{name}")
     if threshold := _input("description_threshold"):
         command.append(f"--description-threshold={threshold}")
     command += [f"--header={line}" for line in _input("headers").splitlines() if line.strip()]

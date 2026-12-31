@@ -388,9 +388,9 @@ def _report_json(report: DriftReport, *, exit_code: int) -> str:
     # A server can send NaN and infinities, which are not JSON. They become strings.
     data = json.loads(json.dumps(data), parse_constant=str)
     text = json.dumps(data, indent=2, allow_nan=False)
-    # Python leaves DEL as it is. "##" starts a command in the logs of some CI systems, even in
-    # the middle of a line. Both can only occur inside strings, where escapes are allowed.
-    return text.replace("\x7f", "\\u007f").replace("##", "#\\u0023")
+    # "##" starts a command in the logs of some CI systems, even in the middle of a line. It can
+    # only occur inside strings, where escapes are allowed.
+    return text.replace("##", "#\\u0023")
 
 
 def _print_replayed(outcomes: list[ReplayOutcome]) -> None:

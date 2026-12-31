@@ -146,6 +146,7 @@ jobs:
           target: mcp-understudy mock examples/weather.drift.json
           contract: examples/weather.drift.json
           strict: true
+          replay: true
       - name: Change the contract
         shell: bash
         run: |

@@ -15,6 +15,11 @@ inputs:
   strict:
     description: Set to true to fail on warnings as well as breaking changes.
     default: "false"
+  replay:
+    description: >
+      Set to true to also repeat the recorded sample calls and compare the shape of the results.
+      The calls really run, side effects included.
+    default: "false"
   description-threshold:
     description: Report changed descriptions as info up to this drift score, from 0 to 1.
     default: "0"
@@ -74,6 +79,7 @@ runs:
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_CONTRACT: ${{ inputs.contract }}
         INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_REPLAY: ${{ inputs.replay }}
         INPUT_DESCRIPTION_THRESHOLD: ${{ inputs.description-threshold }}
         INPUT_HEADERS: ${{ inputs.headers }}
         INPUT_ENV_NAMES: ${{ inputs.env }}

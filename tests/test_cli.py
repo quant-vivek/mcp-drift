@@ -232,14 +232,20 @@ def test_replay_of_an_unchanged_server(two_forecasts: Path) -> None:
     assert "No drift" in result.output
 
 
-def test_replay_finds_a_changed_result(two_forecasts: Path, tmp_path: Path) -> None:
+@pytest.fixture
+def changed_forecast(two_forecasts: Path, tmp_path: Path) -> Path:
+    """The same contract, but the second result has lost a field."""
     changed = tmp_path / "changed.json"
     text = two_forecasts.read_text()
     arguments, response = '"city": "Bergen"\n', '"city": "Bergen",\n'
     assert text.count(arguments) == text.count(response) == 1
     changed.write_text(text.replace(response, ""))
+    return changed
+
+
+def test_replay_finds_a_changed_result(two_forecasts: Path, changed_forecast: Path) -> None:
     verify = ("verify", "-c", two_forecasts)
-    mock = (MCP_UNDERSTUDY, "mock", changed)
+    mock = (MCP_UNDERSTUDY, "mock", changed_forecast)
     # Only running the calls shows it, and that has to be asked for.
     assert run(*verify, *mock).exit_code == 0
     result = run(*verify, "--replay", *mock)
@@ -247,6 +253,17 @@ def test_replay_finds_a_changed_result(two_forecasts: Path, tmp_path: Path) -> N
     assert "samples[1]" in result.output
     assert "samples[0]" not in result.output
     assert "Bergen" not in result.output
+
+
+def test_replay_with_json(two_forecasts: Path, changed_forecast: Path) -> None:
+    mock = (MCP_UNDERSTUDY, "mock", changed_forecast)
+    result = run("verify", "--json", "--replay", "-c", two_forecasts, *mock)
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)  # Fails if anything else is on stdout.
+    assert "Replayed 2 of 2 sample calls" in result.stderr
+    (change,) = (change for change in report["changes"] if change["kind"] == "behaviour")
+    assert (change["severity"], change["name"]) == ("breaking", "forecast")
+    assert change["path"].startswith("samples[1]")
 
 
 def test_replay_skips_tools_that_are_gone(two_forecasts: Path, tmp_path: Path) -> None:

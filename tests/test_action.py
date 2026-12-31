@@ -104,6 +104,18 @@ def test_strict_and_description_threshold(act: Callable[..., Outcome], tmp_path:
     assert act(**inputs, strict="true", description_threshold="0.9").exit_code == 0
 
 
+def test_replay_only_when_asked_for(act: Callable[..., Outcome]) -> None:
+    # The mock answers the recorded calls of the example as they were recorded.
+    inputs = {"target": EXAMPLE_MOCK, "contract": str(EXAMPLE)}
+    result = act(**inputs, replay="true")
+    assert result.exit_code == 0, result.log
+    assert re.search(r"Replayed (\d+) of \1 sample calls", result.log)
+    for off in ("false", ""):
+        result = act(**inputs, replay=off)
+        assert result.exit_code == 0, result.log
+        assert "eplayed" not in result.log
+
+
 def test_headers_and_url(act: Callable[..., Outcome], http_mock_url: str) -> None:
     inputs = {"target": http_mock_url, "contract": str(EXAMPLE)}
     result = act(**inputs, headers="X-First: visible-one\n\nX-Second: visible-two\n")
@@ -133,6 +145,7 @@ def test_environment_variables_are_passed_on_by_name(
     [
         ({"target": " \n"}, "'target' is empty"),
         ({"strict": "yes"}, "'strict' must be true or false"),
+        ({"replay": "yes"}, "'replay' must be true or false"),
         ({"env_names": "NAME=visible"}, "'env' takes names"),
         ({"env_names": "NOT_IN_THE_ENVIRONMENT"}, "no such variable"),
         ({"description_threshold": "2"}, "description-threshold"),
