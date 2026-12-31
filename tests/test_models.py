@@ -1,0 +1,120 @@
+"""The contract file format."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from helpers import EXAMPLE, contract, tool
+from mcp_drift import Contract, ContractError, load_contract, save_contract
+from mcp_drift.models import ToolCall
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+MINIMAL: dict[str, Any] = {"formatVersion": 1, "server": {"name": "s", "version": "1"}}
+
+
+def test_example_is_exactly_what_we_would_write() -> None:
+    assert load_contract(EXAMPLE).to_json() == EXAMPLE.read_text(encoding="utf-8")
+
+
+def test_unknown_server_fields_and_nulls_in_schemas_survive() -> None:
+    schema = {"type": "object", "properties": {"x": {"default": None, "enum": [None, "a"]}}}
+    declared = tool(inputSchema=schema, _meta={"vendor": None}, icons=[{"src": "i.png"}])
+    written = json.loads(contract(tools=[declared]).to_json())["tools"][0]
+    assert written == declared
+
+
+def test_declarations_are_sorted() -> None:
+    names = [item.name for item in contract(tools=[tool("b"), tool("a")]).tools]
+    assert names == ["a", "b"]
+
+
+def test_invisible_characters_are_written_as_escapes() -> None:
+    description = "Zürich 天気\u200b\u202e\U000e0041"
+    text = contract(tools=[tool(description=description)]).to_json()
+    assert "Zürich 天気\\u200b\\u202e\\udb40\\udc41" in text
+    assert Contract.from_json(text).tools[0].description == description
+
+
+@pytest.mark.parametrize(
+    ("annotations", "read_only", "destructive", "idempotent", "open_world"),
+    [
+        ({}, False, True, False, True),
+        ({"destructiveHint": False}, False, False, False, True),
+        ({"readOnlyHint": True}, True, False, True, True),
+        ({"readOnlyHint": True, "destructiveHint": True}, True, False, True, True),
+        ({"idempotentHint": True, "openWorldHint": False}, False, True, True, False),
+    ],
+)
+def test_missing_hints_get_the_defaults_of_the_specification(
+    annotations: dict[str, bool],
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> None:
+    hints = contract(tools=[tool(annotations=annotations)]).tools[0].effective_annotations
+    assert hints.is_read_only is read_only
+    assert hints.is_destructive is destructive
+    assert hints.is_idempotent is idempotent
+    assert hints.is_open_world is open_world
+
+
+def test_calls_match_whatever_the_argument_order_and_number_notation() -> None:
+    same: list[Any] = [{"a": 1, "b": [2.0]}, {"b": [2], "a": 1.0}]
+    different: list[Any] = [{"a": True, "b": [2]}, {"a": 1, "b": ["2"]}]
+    assert len({ToolCall(tool="t", arguments=arguments).key for arguments in same}) == 1
+    assert len({ToolCall(tool="t", arguments=arguments).key for arguments in different}) == 2
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{", "not valid JSON"),
+        ('{"formatVersion": NaN}', "NaN is not a JSON value"),
+        ("[]", "expected a JSON object"),
+        ("{}", "'formatVersion' is missing"),
+        ({**MINIMAL, "formatVersion": 2, "new": 1}, "unsupported formatVersion 2"),
+        ({**MINIMAL, "formatVersion": True}, "unsupported formatVersion True"),
+        ({**MINIMAL, "tool": []}, "tool: Extra inputs are not permitted"),
+        ({**MINIMAL, "tools": [{"name": "x"}]}, "tools.0.inputSchema: Field required"),
+        ({**MINIMAL, "tools": [tool(), tool()]}, "duplicate tool: 't'"),
+        ({**MINIMAL, "samples": [{"tool": "q", "response": {}}]}, "not in the contract: ['q']"),
+        (
+            {
+                **MINIMAL,
+                "tools": [tool()],
+                "samples": [
+                    {"tool": "t", "arguments": {"a": 1, "b": 2}, "response": {}},
+                    {"tool": "t", "arguments": {"b": 2, "a": 1}, "response": {}},
+                ],
+            },
+            "duplicate sample call",
+        ),
+    ],
+)
+def test_invalid_contracts_are_rejected(content: object, message: str) -> None:
+    text = content if isinstance(content, str) else json.dumps(content)
+    with pytest.raises(ContractError) as caught:
+        Contract.from_json(text)
+    assert message in str(caught.value)
+
+
+def test_save_and_load(tmp_path: Path) -> None:
+    path = tmp_path / "new" / "contract.json"
+    original = contract(tools=[tool()])
+    save_contract(original, path)
+    assert load_contract(path) == original
+
+
+def test_unreadable_files_are_reported_with_their_path(tmp_path: Path) -> None:
+    binary = tmp_path / "binary.json"
+    binary.write_bytes(b"\xff\xfe")
+    for path in (tmp_path / "missing.json", tmp_path, binary):
+        with pytest.raises(ContractError, match="cannot read") as caught:
+            load_contract(path)
+        assert str(path) in str(caught.value)
