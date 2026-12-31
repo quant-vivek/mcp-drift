@@ -81,6 +81,8 @@ class ChangeKind(StrEnum):
     SAFETY = "safety"
     DESCRIPTION = "description"
     METADATA = "metadata"
+    BEHAVIOUR = "behaviour"
+    """A recorded call now gives another kind of result. Only found by replaying it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +116,11 @@ class DriftReport:
         failing = {Severity.BREAKING, Severity.WARNING} if strict else {Severity.BREAKING}
         return int(any(change.severity in failing for change in self.changes))
 
+    def including(self, changes: Iterable[Change]) -> DriftReport:
+        """This report with more changes, such as those found by replaying sample calls."""
+        together = [*self.changes, *changes]
+        return DriftReport(tuple(sorted(together, key=lambda change: change.severity.rank)))
+
 
 def diff_contracts(
     baseline: Contract, current: Contract, *, description_threshold: float = 0.0
@@ -125,7 +132,8 @@ def diff_contracts(
     changes whose drift score is at or below it to info. Newly introduced invisible characters
     are a warning whatever the threshold.
 
-    Recorded sample calls are not compared: they are fixtures, not server declarations.
+    Recorded sample calls are not compared: they are fixtures, not server declarations. See
+    ``mcp_understudy.replay`` for those.
     """
     if not 0.0 <= description_threshold <= 1.0:
         raise ValueError("description_threshold must be between 0 and 1")
