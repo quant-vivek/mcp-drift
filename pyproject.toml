@@ -64,12 +64,12 @@ path = "src/mcp_understudy/__init__.py"
 packages = ["src/mcp_understudy"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/examples"]
+include = ["/src", "/tests", "/examples", "/action"]
 
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["src", "tests"]
+files = ["src", "tests", "action"]
 mypy_path = ["tests"]
 plugins = ["pydantic.mypy"]
 warn_unreachable = true

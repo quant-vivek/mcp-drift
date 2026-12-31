@@ -288,24 +288,84 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: quant-vivek/mcp-understudy@v0.2.0
         with:
-          python-version: "3.12"
-      - run: pip install mcp-understudy
-      - name: Check the server against the contract
-        env:
-          TOKEN: ${{ secrets.MCP_TOKEN }}
-        run: >
-          mcp-understudy verify --strict
-          --contract mcp-understudy.json
-          --header "Authorization: Bearer $TOKEN"
-          https://example.com/mcp
+          target: https://example.com/mcp
+          strict: true
+          headers: |
+            Authorization: Bearer ${{ secrets.MCP_TOKEN }}
 ```
 
-Leave out `--strict` to fail only on breaking changes. When a change is fine with you, record the
+The step fails exactly when `verify` would, and the job summary shows the changes as a table.
+
+| Input | Meaning |
+| --- | --- |
+| `target` | The server: a URL, or the command that starts it. Required. |
+| `contract` | The contract file. Default: `mcp-understudy.json`. |
+| `strict` | `true` to fail on warnings too. Default: `false`. |
+| `replay` | `true` to also [repeat the recorded sample calls](#replaying-sample-calls). They really run, side effects included. Default: `false`. |
+| `description-threshold` | See [Changed descriptions](#changed-descriptions). Default: `0`. |
+| `headers` | HTTP headers for a URL, one `Name: value` per line. Take credentials from secrets: GitHub shows inputs in the log and masks only secrets. |
+| `env` | Names of environment variables to pass on to a server started by command. Set their values with `env:` on the step. |
+| `version` | Install this version from PyPI instead of the one that belongs to the action. It needs 0.2.0 or later. |
+
+| Output | Meaning |
+| --- | --- |
+| `drifted` | `true` or `false`. Empty if the comparison could not be made. |
+| `report` | Path of the [JSON report](#json-output). Empty if the comparison could not be made. |
+
+A server started by command runs with the Python, Node.js and packages that earlier steps have set
+up:
+
+```yaml
+      - uses: quant-vivek/mcp-understudy@v0.2.0
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+        with:
+          target: npx -y some-mcp-server
+          env: API_KEY
+```
+
+Leave out `strict` to fail only on breaking changes. When a change is fine with you, record the
 server again and commit the new contract. The diff shows reviewers what they are agreeing to.
 
 Tests that use only `mcp-understudy mock` need no secrets, so they also work on pull requests from forks.
+
+### JSON output
+
+For other CI systems and scripts, `mcp-understudy verify --json` prints one JSON object in place of
+the table. The exit codes stay the same, and errors still go to stderr.
+
+```json
+{
+  "formatVersion": 1,
+  "failed": true,
+  "exitCode": 1,
+  "counts": {
+    "breaking": 1,
+    "warning": 0,
+    "info": 0
+  },
+  "changes": [
+    {
+      "severity": "breaking",
+      "kind": "schema",
+      "subject": "tool",
+      "name": "get_forecast",
+      "path": "outputSchema.high",
+      "message": "may now also return null",
+      "before": "number",
+      "after": "number | null",
+      "drift": null
+    }
+  ]
+}
+```
+
+`drift` is the score of a changed description. Later releases may add fields and kinds of change
+without raising `formatVersion`. Everything outside visible ASCII is written as `\u` escapes, so
+that text from the server cannot control a terminal or a CI log. Once parsed, it is the original
+text again, so escape it before you print it.
 
 ## Use as a library
 
@@ -341,6 +401,9 @@ Each accepts `strict=True`.
   that behaves differently behind the same declaration.
 - `--replay` sees only the calls you recorded, and only the shape of their results. It does not
   notice wrong values, reworded text, or a changed item in a list that is empty in either result.
+- With `--replay`, a tool that returns an object keyed by changing values, such as ids, is reported
+  as breaking unless its output schema describes the values with a schema in `additionalProperties`
+  (`true` is not enough). The keys appear in the report either way.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns
   marked placeholders for those, or an error with `--strict`.
 - The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
