@@ -1,0 +1,294 @@
+"""The only module that talks to the ``mcp`` SDK, covering both its major versions.
+
+Version 2 renamed or moved much of what version 1 offered. The differences are kept here so
+that the recorder and the mock server can be written once. SDK modules are loaded dynamically
+and typed as ``Any``, because no single set of annotations describes both versions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
+from datetime import timedelta
+from importlib import import_module
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
+
+from pydantic import AnyUrl, BaseModel, ConfigDict
+
+if TYPE_CHECKING:
+    from starlette.types import Receive, Scope, Send
+
+    from mcp_drift.models import JsonObject
+
+SDK_VERSION: Final = version("mcp")
+IS_V2: Final = int(SDK_VERSION.partition(".")[0]) >= 2
+
+INVALID_PARAMS: Final = -32602
+METHOD_NOT_FOUND: Final = -32601
+
+_types: Any = import_module("mcp.types")
+_exceptions: Any = import_module("mcp.shared.exceptions")
+
+ProtocolError: type[Exception] = _exceptions.MCPError if IS_V2 else _exceptions.McpError
+"""Raised by the SDK when the other side answers a request with a JSON-RPC error."""
+
+_REQUESTS: Final = {
+    "tools/list": "ListToolsRequest",
+    "tools/call": "CallToolRequest",
+    "resources/list": "ListResourcesRequest",
+    "resources/templates/list": "ListResourceTemplatesRequest",
+    "resources/read": "ReadResourceRequest",
+    "prompts/list": "ListPromptsRequest",
+    "prompts/get": "GetPromptRequest",
+}
+_RESULTS: Final = {method: name.replace("Request", "Result") for method, name in _REQUESTS.items()}
+
+
+def protocol_error(code: int, message: str) -> Exception:
+    """Build the exception that makes the SDK answer a request with a JSON-RPC error."""
+    if IS_V2:
+        return ProtocolError(code, message)
+    return ProtocolError(_types.ErrorData(code=code, message=message))
+
+
+def error_code(error: Exception) -> int | None:
+    code = getattr(getattr(error, "error", None), "code", None)
+    return code if isinstance(code, int) else None
+
+
+# --------------------------------------------------------------------------------------
+# Client
+# --------------------------------------------------------------------------------------
+
+Transport: TypeAlias = AbstractAsyncContextManager[Any]
+
+
+class _RawResult(BaseModel):
+    """Accepts any result unchanged.
+
+    The SDK's own result types would drop fields they do not know (version 2) or rewrite
+    resource URIs (version 1), making a contract depend on which SDK recorded it.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+
+@dataclass(frozen=True, slots=True)
+class Connection:
+    """An initialised client session."""
+
+    session: Any
+    server_info: JsonObject
+    capabilities: JsonObject
+    instructions: str | None
+    protocol_version: str | None
+
+    async def request(self, method: str, params: JsonObject | None = None) -> JsonObject:
+        """Send a request and return the server's result exactly as it was sent."""
+        request = getattr(_types, _REQUESTS[method]).model_validate(
+            {"method": method, "params": params}
+        )
+        result = await self.session.send_request(request, _RawResult)
+        return dict(result.model_extra or {})
+
+    async def list_tools_for_calling(self) -> None:
+        """Let the SDK see the tool list before calling tools.
+
+        From protocol 2026-07-28 a tool can ask for some arguments to be repeated as HTTP
+        headers. The SDK does that by itself, but only for tools it has listed.
+        """
+        if not IS_V2:
+            return
+        cursor: str | None = None
+        while True:
+            params = _types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            listing = await self.session.list_tools(params=params)
+            if not listing.next_cursor or listing.next_cursor == cursor:
+                return
+            cursor = listing.next_cursor
+
+
+def stdio_transport(
+    command: str, args: list[str], env: Mapping[str, str], cwd: str | None
+) -> Transport:
+    """Start a server as a subprocess. ``env`` is added to a minimal default environment."""
+    stdio: Any = import_module("mcp.client.stdio")
+    parameters = stdio.StdioServerParameters(command=command, args=args, env=dict(env), cwd=cwd)
+    transport: Transport = stdio.stdio_client(parameters)
+    return transport
+
+
+def sse_transport(url: str, headers: Mapping[str, str], timeout: float) -> Transport:
+    """Connect to a server that uses the older HTTP+SSE transport."""
+    sse: Any = import_module("mcp.client.sse")
+    transport: Transport = sse.sse_client(
+        url, headers=dict(headers), timeout=timeout, sse_read_timeout=timeout
+    )
+    return transport
+
+
+@asynccontextmanager
+async def http_transport(url: str, headers: Mapping[str, str]) -> AsyncIterator[Any]:
+    """Connect to a server that uses the Streamable HTTP transport."""
+    http: Any = import_module("mcp.client.streamable_http")
+    utilities: Any = import_module("mcp.shared._httpx_utils")
+    async with (
+        utilities.create_mcp_http_client(headers=dict(headers)) as client,
+        http.streamable_http_client(url, http_client=client) as streams,
+    ):
+        yield streams[0], streams[1]
+
+
+@asynccontextmanager
+async def connect(
+    transport: Transport, *, timeout: float, client_version: str
+) -> AsyncIterator[Connection]:
+    """Open a session over a transport and perform the protocol handshake."""
+    client_info = _types.Implementation(name="mcp-drift", version=client_version)
+    if IS_V2:
+        client_class: Any = import_module("mcp").Client
+        async with client_class(
+            transport,
+            read_timeout_seconds=timeout,
+            client_info=client_info,
+            validate_tool_results=False,
+            cache=None,
+        ) as client:
+            session = client.session
+            yield Connection(
+                session=session,
+                server_info=_dump(session.server_info),
+                capabilities=_dump(session.server_capabilities),
+                instructions=session.instructions,
+                protocol_version=session.protocol_version,
+            )
+        return
+
+    session_class: Any = import_module("mcp").ClientSession
+    async with (
+        transport as streams,
+        session_class(
+            streams[0],
+            streams[1],
+            read_timeout_seconds=timedelta(seconds=timeout),
+            client_info=client_info,
+        ) as session,
+    ):
+        handshake = await session.initialize()
+        yield Connection(
+            session=session,
+            server_info=_dump(handshake.serverInfo),
+            capabilities=_dump(handshake.capabilities),
+            instructions=handshake.instructions,
+            protocol_version=str(handshake.protocolVersion),
+        )
+
+
+def _dump(model: BaseModel | None) -> JsonObject:
+    if model is None:
+        return {}
+    return model.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+# --------------------------------------------------------------------------------------
+# Server
+# --------------------------------------------------------------------------------------
+
+Handler: TypeAlias = Callable[["JsonObject"], Awaitable[Any]]
+"""Takes a request's params and returns an SDK result built by ``build_result``."""
+
+
+def build_result(method: str, data: JsonObject) -> Any:
+    """Validate the result of a request against the SDK's own type for it."""
+    return getattr(_types, _RESULTS[method]).model_validate(data)
+
+
+def build_listing(method: str, data: JsonObject) -> Any:
+    """Like ``build_result``, for results whose resource URIs must reach the client unchanged."""
+    result = build_result(method, data)
+    # Version 1 parses URIs into objects that rewrite them. Its empty result type accepts any
+    # field, so the checked data can be sent as it is.
+    return result if IS_V2 else _types.EmptyResult.model_validate(data)
+
+
+def received_uri(uri: str) -> str:
+    """How a URI looks by the time that a request handler sees it."""
+    return uri if IS_V2 else str(AnyUrl(uri))
+
+
+def create_server(
+    *,
+    name: str,
+    version: str,
+    title: str | None,
+    instructions: str | None,
+    handlers: Mapping[str, Handler],
+) -> Any:
+    """Create a low-level server. It advertises only what it has handlers for."""
+    server_class: Any = import_module("mcp.server.lowlevel").Server
+    if IS_V2:
+        server = server_class(name, version=version, title=title, instructions=instructions)
+        for method, handler in handlers.items():
+            request_type = getattr(_types, _REQUESTS[method])
+            server.add_request_handler(method, _params_type(request_type), _v2_handler(handler))
+        return server
+
+    server = server_class(name, version=version, instructions=instructions)
+    for method, handler in handlers.items():
+        server.request_handlers[getattr(_types, _REQUESTS[method])] = _v1_handler(handler)
+    return server
+
+
+def _v1_handler(handler: Handler) -> Callable[[Any], Awaitable[Any]]:
+    async def handle(request: Any) -> Any:
+        return _types.ServerResult(await handler(_dump(request.params)))
+
+    return handle
+
+
+def _v2_handler(handler: Handler) -> Callable[[Any, Any], Awaitable[Any]]:
+    async def handle(_context: Any, params: Any) -> Any:
+        return await handler(_dump(params))
+
+    return handle
+
+
+def _params_type(request_type: Any) -> Any:
+    names = {
+        "CallToolRequest": "CallToolRequestParams",
+        "ReadResourceRequest": "ReadResourceRequestParams",
+        "GetPromptRequest": "GetPromptRequestParams",
+    }
+    return getattr(_types, names.get(request_type.__name__, "PaginatedRequestParams"))
+
+
+async def serve_stdio(server: Any) -> None:
+    """Serve one client over this process's stdin and stdout."""
+    stdio: Any = import_module("mcp.server.stdio")
+    async with stdio.stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
+
+
+class HttpEndpoint:
+    """ASGI application that serves a server over Streamable HTTP."""
+
+    def __init__(self, server: Any, *, local_only: bool) -> None:
+        manager: Any = import_module("mcp.server.streamable_http_manager")
+        security: Any = import_module("mcp.server.transport_security")
+        # Stops a web page from reaching a server on this machine through DNS rebinding.
+        settings = security.TransportSecuritySettings(
+            enable_dns_rebinding_protection=local_only,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+        self._manager = manager.StreamableHTTPSessionManager(app=server, security_settings=settings)
+
+    def run(self) -> AbstractAsyncContextManager[None]:
+        """Keep the sessions of this endpoint alive. Must be entered before it is called."""
+        context: AbstractAsyncContextManager[None] = self._manager.run()
+        return context
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._manager.handle_request(scope, receive, send)

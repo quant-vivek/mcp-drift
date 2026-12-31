@@ -1,0 +1,415 @@
+"""The ``mcp-drift`` command.
+
+Exit codes: 0 when all is well, 1 when ``verify`` finds drift, and 2 when the command could not
+do its job. CI can therefore tell a changed server from one that is down.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shlex
+import shutil
+from enum import StrEnum
+from importlib.metadata import version
+from pathlib import Path  # noqa: TC003 - typer needs it at runtime
+from typing import TYPE_CHECKING, Annotated, Final, NoReturn
+from urllib.parse import urlsplit
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+from mcp_drift.differ import Severity, diff_contracts
+from mcp_drift.mocker import HTTP_PATH, MockError, serve_http, serve_stdio
+from mcp_drift.models import (
+    DEFAULT_CONTRACT_PATH,
+    Contract,
+    ContractError,
+    escape_invisible,
+    load_contract,
+    save_contract,
+)
+from mcp_drift.recorder import (
+    DEFAULT_TIMEOUT,
+    HttpTarget,
+    RecordError,
+    StdioTarget,
+    Target,
+    load_calls,
+    record_contract,
+)
+
+if TYPE_CHECKING:
+    from pydantic import JsonValue
+
+    from mcp_drift.differ import Change, DriftReport
+
+EXIT_ERROR: Final = 2
+
+_STYLES: Final = {
+    Severity.BREAKING: "bold red",
+    Severity.WARNING: "yellow",
+    Severity.INFO: "dim",
+}
+
+app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    # Local variables can hold credentials passed as headers or environment variables.
+    pretty_exceptions_show_locals=False,
+    help="Contract testing, schema-drift detection and offline mocking for MCP servers.",
+)
+
+# Everything after the first word of TARGET belongs to the server's own command line.
+_TARGET_LAST: Final = {"allow_interspersed_args": False}
+
+
+class ClientTransport(StrEnum):
+    """How to talk to a server given as a URL."""
+
+    AUTO = "auto"
+    HTTP = "http"
+    SSE = "sse"
+
+
+class ServerTransport(StrEnum):
+    """How the mock server is reached."""
+
+    STDIO = "stdio"
+    HTTP = "http"
+
+
+TargetArgument = Annotated[
+    list[str],
+    typer.Argument(
+        metavar="TARGET...",
+        help="The server: a URL, or the command that starts it. Goes after all options.",
+        show_default=False,
+    ),
+]
+EnvOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--env",
+        "-e",
+        metavar="NAME[=VALUE]",
+        help="Environment variable for a server started by command. Without a value, it is "
+        "passed on from the current environment. Repeatable.",
+        show_default=False,
+    ),
+]
+HeaderOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--header",
+        "-H",
+        metavar="'NAME: VALUE'",
+        help="HTTP header for a server given as a URL. Repeatable.",
+        show_default=False,
+    ),
+]
+TransportOption = Annotated[
+    ClientTransport,
+    typer.Option(
+        "--transport",
+        help="Transport for a URL. 'auto' means SSE if the path ends in /sse, and otherwise "
+        "Streamable HTTP.",
+    ),
+]
+TimeoutOption = Annotated[
+    float, typer.Option("--timeout", min=0.1, help="Seconds to wait for each answer.")
+]
+
+
+def _print_version(requested: bool) -> None:
+    if requested:
+        typer.echo(f"mcp-drift {version('mcp-drift')} (mcp {version('mcp')})")
+        raise typer.Exit
+
+
+@app.callback()
+def main(
+    _version: Annotated[
+        bool,
+        typer.Option(
+            "--version", help="Show the version and exit.", callback=_print_version, is_eager=True
+        ),
+    ] = False,
+) -> None:
+    """Contract testing, schema-drift detection and offline mocking for MCP servers."""
+
+
+@app.command(context_settings=_TARGET_LAST)
+def record(
+    target: TargetArgument,
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="Contract file to write.")
+    ] = DEFAULT_CONTRACT_PATH,
+    seed: Annotated[
+        Path | None,
+        typer.Option(
+            "--seed",
+            "-s",
+            help="YAML or JSON file with tool calls to execute and record. They really run.",
+        ),
+    ] = None,
+    env: EnvOption = None,
+    header: HeaderOption = None,
+    transport: TransportOption = ClientTransport.AUTO,
+    timeout: TimeoutOption = DEFAULT_TIMEOUT,
+) -> None:
+    """Snapshot a live MCP server into a contract file."""
+    server = _parse_target(target, env or [], header or [], transport)
+    try:
+        calls = load_calls(seed) if seed else []
+        contract = asyncio.run(record_contract(server, calls=calls, timeout=timeout))
+        dropped = 0 if seed else _count_samples(output)
+        save_contract(contract, output)
+    except (RecordError, OSError) as error:
+        _fail(error)
+
+    console = _console()
+    console.print(Text(f"Recorded {_summary(contract)} to {output}", style="green"), soft_wrap=True)
+    if failed := [sample.tool for sample in contract.samples if sample.response.is_error]:
+        names = escape_invisible(", ".join(dict.fromkeys(failed)))
+        message = f"{len(failed)} sample call(s) returned an error, recorded as is: {names}"
+        console.print(Text(message, style="yellow"), soft_wrap=True)
+    if dropped:
+        message = (
+            f"Dropped {dropped} sample call(s) from the previous file. Use --seed to keep them."
+        )
+        console.print(Text(message, style="yellow"), soft_wrap=True)
+
+
+@app.command(context_settings=_TARGET_LAST)
+def verify(
+    target: TargetArgument,
+    contract: Annotated[
+        Path, typer.Option("--contract", "-c", help="Contract file to compare with.")
+    ] = DEFAULT_CONTRACT_PATH,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Fail on warnings as well as breaking changes.")
+    ] = False,
+    description_threshold: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            max=1.0,
+            help="Report changed descriptions as info up to this drift score, from 0 to 1.",
+        ),
+    ] = 0.0,
+    env: EnvOption = None,
+    header: HeaderOption = None,
+    transport: TransportOption = ClientTransport.AUTO,
+    timeout: TimeoutOption = DEFAULT_TIMEOUT,
+) -> None:
+    """Compare a live MCP server with a contract file. Exits with 1 if it has drifted."""
+    server = _parse_target(target, env or [], header or [], transport)
+    try:
+        baseline = load_contract(contract)
+        current = asyncio.run(record_contract(server, timeout=timeout))
+    except (ContractError, RecordError) as error:
+        _fail(error)
+
+    report = diff_contracts(baseline, current, description_threshold=description_threshold)
+    exit_code = report.exit_code(strict=strict)
+    _print_report(report, failed=exit_code != 0)
+    raise typer.Exit(exit_code)
+
+
+@app.command()
+def mock(
+    contract: Annotated[
+        Path, typer.Argument(help="Contract file to serve.")
+    ] = DEFAULT_CONTRACT_PATH,
+    transport: Annotated[
+        ServerTransport, typer.Option("--transport", "-t", help="How clients connect.")
+    ] = ServerTransport.STDIO,
+    host: Annotated[
+        str,
+        typer.Option(help="Address to listen on, for HTTP. Only loopback is private."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int, typer.Option("--port", "-p", min=1, max=65535, help="Port to listen on, for HTTP.")
+    ] = 8000,
+) -> None:
+    """Serve a contract file as a local MCP server, without the real one."""
+    # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
+    logging.basicConfig(level=logging.WARNING, format="mcp-drift: %(message)s")
+    # Version 1 of the SDK logs a traceback here whenever an HTTP client simply disconnects.
+    logging.getLogger("mcp.server.streamable_http").setLevel(logging.CRITICAL)
+    try:
+        loaded = load_contract(contract)
+        if transport is ServerTransport.STDIO:
+            asyncio.run(serve_stdio(loaded))
+        else:
+            address = f"[{host}]" if ":" in host else host
+            message = f"Serving {_summary(loaded)} at http://{address}:{port}{HTTP_PATH}"
+            _console(stderr=True).print(Text(message), soft_wrap=True)
+            asyncio.run(serve_http(loaded, host=host, port=port))
+    except (ContractError, MockError) as error:
+        _fail(error)
+
+
+# -- targets --------------------------------------------------------------------------
+
+
+def _parse_target(
+    words: list[str], env: list[str], headers: list[str], transport: ClientTransport
+) -> Target:
+    first = words[0]
+    if first.startswith(("http://", "https://")):
+        if len(words) > 1:
+            raise typer.BadParameter(
+                f"unexpected {words[1]!r} after the URL. Options go before the URL."
+            )
+        if env:
+            raise typer.BadParameter("--env only applies to a server started by command.")
+        is_sse = transport is ClientTransport.SSE or (
+            transport is ClientTransport.AUTO and urlsplit(first).path.rstrip("/").endswith("/sse")
+        )
+        return HttpTarget(first, dict(map(_parse_header, headers)), "sse" if is_sse else "http")
+
+    if headers or transport is not ClientTransport.AUTO:
+        raise typer.BadParameter("--header and --transport only apply to a server given as a URL.")
+    if len(words) == 1 and shutil.which(first) is None:
+        # A whole command line in one argument, as in `mcp-drift record "python server.py"`.
+        words = shlex.split(first, posix=os.name != "nt") or words
+    return StdioTarget(words[0], tuple(words[1:]), dict(map(_parse_env, env)))
+
+
+def _parse_env(text: str) -> tuple[str, str]:
+    name, separator, value = text.partition("=")
+    if not name:
+        raise typer.BadParameter(f"--env needs a name: {text!r}")
+    if separator:
+        return name, value
+    if name not in os.environ:
+        raise typer.BadParameter(f"--env {name}: there is no such variable in the environment.")
+    return name, os.environ[name]
+
+
+def _parse_header(text: str) -> tuple[str, str]:
+    name, separator, value = text.partition(":")
+    if not separator or not name.strip():
+        # The text itself is not repeated, because it may be a credential.
+        raise typer.BadParameter("--header must look like 'Name: value'.")
+    return name.strip(), value.strip()
+
+
+# -- output ---------------------------------------------------------------------------
+
+
+def _console(*, stderr: bool = False) -> Console:
+    console = Console(stderr=stderr, highlight=False)
+    if not console.is_terminal and "COLUMNS" not in os.environ:
+        console.width = 140  # CI logs are wider than the 80 columns that would be assumed.
+    return console
+
+
+def _fail(error: Exception) -> NoReturn:
+    message = Text("error: ", style="bold red").append(escape_invisible(str(error)), style="none")
+    _console(stderr=True).print(message, soft_wrap=True)
+    raise typer.Exit(EXIT_ERROR) from error
+
+
+def _count_samples(path: Path) -> int:
+    """How many samples a contract file holds, treating an unreadable one as empty."""
+    try:
+        return len(load_contract(path).samples)
+    except ContractError:
+        return 0
+
+
+def _summary(contract: Contract) -> str:
+    counts = {
+        "tool": len(contract.tools),
+        "resource": len(contract.resources),
+        "resource template": len(contract.resource_templates),
+        "prompt": len(contract.prompts),
+        "sample call": len(contract.samples),
+    }
+    parts = [
+        f"{count} {noun}{'' if count == 1 else 's'}"
+        for noun, count in counts.items()
+        if count or noun == "tool"
+    ]
+    return f"{escape_invisible(contract.server.name)} ({', '.join(parts)})"
+
+
+def _print_report(report: DriftReport, *, failed: bool) -> None:
+    console = _console()
+    if not report.changes:
+        console.print(Text("No drift: the server matches the contract.", style="green"))
+        return
+
+    table = Table(box=box.ROUNDED, header_style="bold")
+    table.add_column("Severity", no_wrap=True)
+    for title, ratio in (("Item", 2), ("Location", 3), ("Change", 4), ("Before", 3), ("After", 3)):
+        table.add_column(title, ratio=ratio, overflow="fold")
+    previous: Severity | None = None
+    for change in report.changes:
+        if previous not in (None, change.severity):
+            table.add_section()
+        previous = change.severity
+        before, after = _show_values(change)
+        # `Text`, because server-supplied strings must not be read as Rich markup.
+        table.add_row(
+            Text(change.severity.upper(), style=_STYLES[change.severity]),
+            Text(escape_invisible(f"{change.subject} {change.name}")),
+            Text(escape_invisible(change.path)),
+            Text(escape_invisible(change.message)),
+            Text(before),
+            Text(after),
+        )
+    console.print(table)
+
+    counts = ", ".join(f"{len(report.of(severity))} {severity}" for severity in Severity)
+    verdict = Text("FAILED", style="bold red") if failed else Text("PASSED", style="bold green")
+    console.print(verdict.append(f"  {counts}", style="none"))
+
+
+_MAX_SHOWN: Final = 240
+_CONTEXT: Final = 30
+
+
+def _show_values(change: Change) -> tuple[str, str]:
+    before, after = change.before, change.after
+    if isinstance(before, str) and isinstance(after, str):
+        before, after = _crop_to_difference(before, after)
+    return _show(before), _show(after)
+
+
+def _crop_to_difference(before: str, after: str) -> tuple[str, str]:
+    """Cut away what two long texts share, so that an edit near the end stays visible."""
+    if max(len(before), len(after)) <= _MAX_SHOWN:
+        return before, after
+    start = _shared_length(before, after)
+    rest_before, rest_after = before[start:], after[start:]
+    shared_end = _shared_length(rest_before[::-1], rest_after[::-1])
+
+    def crop(text: str) -> str:
+        first = max(0, start - _CONTEXT)
+        last = min(len(text), len(text) - shared_end + _CONTEXT)
+        return f"{'…' if first else ''}{text[first:last]}{'…' if last < len(text) else ''}"
+
+    return crop(before), crop(after)
+
+
+def _shared_length(first: str, second: str) -> int:
+    """The number of characters two texts have in common at the start."""
+    pairs = enumerate(zip(first, second, strict=False))
+    return next((i for i, (a, b) in pairs if a != b), min(len(first), len(second)))
+
+
+def _show(value: JsonValue) -> str:
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = escape_invisible(text)
+    return text if len(text) <= _MAX_SHOWN else f"{text[:_MAX_SHOWN]}…"

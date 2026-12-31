@@ -178,8 +178,8 @@ class ToolCall(_FileSection):
 
     @property
     def key(self) -> tuple[str, str]:
-        """Identity of the call, independent of the order of argument keys."""
-        return self.tool, json.dumps(self.arguments, sort_keys=True)
+        """Identity of the call: argument order and ``1`` versus ``1.0`` do not matter."""
+        return self.tool, json.dumps(_normalise_numbers(self.arguments), sort_keys=True)
 
 
 class SeedFile(_FileSection):
@@ -281,7 +281,7 @@ class Contract(_FileSection):
         try:
             return cls.model_validate(data)
         except ValidationError as error:
-            raise ContractError(f"invalid contract:\n{_describe(error)}") from error
+            raise ContractError(f"invalid contract:\n{describe_validation_error(error)}") from error
 
     def to_json(self) -> str:
         """Serialise to the contract file format.
@@ -292,7 +292,7 @@ class Contract(_FileSection):
         """
         data = self.model_dump(mode="json", by_alias=True, exclude_none=True)
         text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
-        return "".join(map(_escape_invisible, text)) + "\n"
+        return escape_invisible(text) + "\n"
 
 
 def load_contract(path: Path) -> Contract:
@@ -322,15 +322,29 @@ def _require_unique(kind: str, keys: Iterable[Hashable]) -> None:
         seen.add(key)
 
 
-def _escape_invisible(char: str) -> str:
-    return char if char.isprintable() or char == "\n" else json.dumps(char)[1:-1]
+def escape_invisible(text: str) -> str:
+    """Write characters that do not show up when printed, except newlines, as escapes."""
+    return "".join(
+        char if char.isprintable() or char == "\n" else json.dumps(char)[1:-1] for char in text
+    )
+
+
+def _normalise_numbers(value: JsonValue) -> JsonValue:
+    """Turn whole floats into integers. JSON has one number type, and clients differ."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_normalise_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalise_numbers(item) for key, item in value.items()}
+    return value
 
 
 def _reject_constant(name: str) -> NoReturn:
     raise ValueError(f"{name} is not a JSON value")
 
 
-def _describe(error: ValidationError) -> str:
+def describe_validation_error(error: ValidationError) -> str:
     """List each problem with its location, one per line."""
     return "\n".join(
         f"  {'.'.join(str(part) for part in problem['loc']) or '(contract)'}: {problem['msg']}"
