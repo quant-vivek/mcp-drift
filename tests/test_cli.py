@@ -128,6 +128,65 @@ def test_version() -> None:
     assert result.output.startswith("mcp-understudy ")
 
 
+# -- verify --replay ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_forecasts(tmp_path: Path) -> Path:
+    """A contract with two recorded calls to one tool."""
+    seed, output = tmp_path / "seed.yaml", tmp_path / "sampled.json"
+    seed.write_text(
+        "calls:\n  - {tool: forecast, arguments: {city: Oslo}}\n"
+        "  - {tool: forecast, arguments: {city: Bergen}}\n"
+    )
+    result = run("record", "-o", output, "--seed", seed, *SERVER)
+    assert result.exit_code == 0, result.output
+    return output
+
+
+def test_replay_of_an_unchanged_server(two_forecasts: Path) -> None:
+    result = run("verify", "--replay", "--strict", "-c", two_forecasts, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Replayed 2 of 2 sample calls" in result.output
+    assert "No drift" in result.output
+
+
+def test_replay_finds_a_changed_result(two_forecasts: Path, tmp_path: Path) -> None:
+    changed = tmp_path / "changed.json"
+    text = two_forecasts.read_text()
+    arguments, response = '"city": "Bergen"\n', '"city": "Bergen",\n'
+    assert text.count(arguments) == text.count(response) == 1
+    changed.write_text(text.replace(response, ""))
+    verify = ("verify", "-c", two_forecasts)
+    mock = (MCP_UNDERSTUDY, "mock", changed)
+    # Only running the calls shows it, and that has to be asked for.
+    assert run(*verify, *mock).exit_code == 0
+    result = run(*verify, "--replay", *mock)
+    assert result.exit_code == 1, result.output
+    assert "samples[1]" in result.output
+    assert "samples[0]" not in result.output
+    assert "Bergen" not in result.output
+
+
+def test_replay_skips_tools_that_are_gone(two_forecasts: Path, tmp_path: Path) -> None:
+    other = _write(tmp_path / "other.json", tool("other"))
+    result = run("verify", "--replay", "-c", two_forecasts, MCP_UNDERSTUDY, "mock", other)
+    assert result.exit_code == 1, result.output
+    assert "Replayed 0 of 2 sample calls" in result.output
+    assert "tool removed" in result.output
+
+
+def test_replay_without_samples_says_so(recorded: Path) -> None:
+    result = run("verify", "--replay", "-c", recorded, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Nothing was replayed" in result.output
+
+
+def test_replay_of_an_unreachable_server(two_forecasts: Path) -> None:
+    result = run("verify", "--replay", "-c", two_forecasts, sys.executable, "-c", "pass")
+    assert result.exit_code == 2, result.output
+
+
 # -- record ------------------------------------------------------------------------------
 
 

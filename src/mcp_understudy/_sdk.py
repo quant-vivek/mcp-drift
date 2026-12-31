@@ -58,6 +58,14 @@ def error_code(error: Exception) -> int | None:
     return code if isinstance(code, int) else None
 
 
+def is_connection_closed(error: Exception) -> bool:
+    """Whether the SDK raised this because the server is gone, and not because it answered.
+
+    The code alone does not tell, since servers may use it for errors of their own.
+    """
+    return error_code(error) == -32000 and str(error) == "Connection closed"
+
+
 # --------------------------------------------------------------------------------------
 # Client
 # --------------------------------------------------------------------------------------
