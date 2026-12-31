@@ -89,7 +89,7 @@ async def record_contract(
     """
     try:
         async with _sdk.connect(
-            _transport(target, timeout), timeout=timeout, client_version=version("mcp-drift")
+            _transport(target, timeout), timeout=timeout, client_version=version("mcp-drift-check")
         ) as connection:
             return await _record(connection, calls)
     except Exception as error:

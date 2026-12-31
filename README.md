@@ -1,8 +1,8 @@
 # mcp-drift
 
 [![CI](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/mcp-drift)](https://pypi.org/project/mcp-drift/)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/mcp-drift/)
+[![PyPI](https://img.shields.io/pypi/v/mcp-drift-check)](https://pypi.org/project/mcp-drift-check/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/mcp-drift-check/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/quant-vivek/mcp-drift/blob/main/LICENSE)
 
 Contract tests for the MCP servers your agent depends on.
@@ -37,8 +37,11 @@ It is a Python command and library. There is no broker or service to run.
 ## Install
 
 ```bash
-pip install mcp-drift
+pip install mcp-drift-check
 ```
+
+The package is called `mcp-drift-check` on PyPI. The command is `mcp-drift` and the import is
+`mcp_drift`. The PyPI project `mcpdrift` is unrelated.
 
 It needs Python 3.11 or later and works with versions 1 (from 1.24) and 2 of the official `mcp`
 SDK, so it can be installed next to `langchain-mcp-adapters`, which needs version 1.
@@ -245,7 +248,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install mcp-drift
+      - run: pip install mcp-drift-check
       - name: Check the server against the contract
         env:
           TOKEN: ${{ secrets.MCP_TOKEN }}
