@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from typer.testing import CliRunner
 
-from helpers import EXAMPLE, MCP_DRIFT, SERVER_SCRIPT, contract, tool
-from mcp_drift import load_contract, save_contract
-from mcp_drift.cli import _crop_to_difference, app
+from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT, contract, tool
+from mcp_understudy import load_contract, save_contract
+from mcp_understudy.cli import _crop_to_difference, app
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -67,7 +67,7 @@ def test_warnings_fail_only_when_strict(tmp_path: Path) -> None:
     before = _write(tmp_path / "before.json", tool(description="Returns one two three four."))
     after = _write(tmp_path / "after.json", tool(description="Returns one two three five."))
     verify = ("verify", "-c", before)
-    mock = (MCP_DRIFT, "mock", after)
+    mock = (MCP_UNDERSTUDY, "mock", after)
     assert run(*verify, *mock).exit_code == 0
     assert run(*verify, "--strict", *mock).exit_code == 1
     assert run(*verify, "--strict", "--description-threshold", "0.9", *mock).exit_code == 0
@@ -125,7 +125,7 @@ def test_header_errors_do_not_repeat_the_value() -> None:
 def test_version() -> None:
     result = run("--version")
     assert result.exit_code == 0
-    assert result.output.startswith("mcp-drift ")
+    assert result.output.startswith("mcp-understudy ")
 
 
 # -- record ------------------------------------------------------------------------------
@@ -187,7 +187,7 @@ def test_hostile_text_cannot_control_the_terminal(tmp_path: Path) -> None:
     before = _write(tmp_path / "before.json", tool(description=f"{text}end"))
     hostile = f"{text}end \x1b[31mINJECTED [bold]markup[/bold]\x1b]0;title\x07 \u200b"
     after = _write(tmp_path / "after.json", tool(description=hostile), tool("[red]name\x1b[2J"))
-    result = run("verify", "-c", before, MCP_DRIFT, "mock", after)
+    result = run("verify", "-c", before, MCP_UNDERSTUDY, "mock", after)
     assert result.exit_code == 0, result.output
     assert not {"\x1b", "\x07", "\u200b"} & set(result.stdout)
     # The markup is shown and not applied, and the edit at the far end was not cut off.
@@ -214,7 +214,7 @@ def test_cropping_when_one_text_continues_the_other() -> None:
 def test_mock_keeps_stdout_for_the_protocol() -> None:
     # With no client, stdin ends at once and the server stops without having said anything.
     process = subprocess.run(
-        [MCP_DRIFT, "mock", str(EXAMPLE)],
+        [MCP_UNDERSTUDY, "mock", str(EXAMPLE)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=30,

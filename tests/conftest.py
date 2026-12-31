@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from helpers import EXAMPLE, MCP_DRIFT, SERVER_SCRIPT
+from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -62,8 +62,8 @@ def sse_server_url() -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def http_mock_url() -> Iterator[str]:
-    """The example contract, served by ``mcp-drift mock --transport http``."""
+    """The example contract, served by ``mcp-understudy mock --transport http``."""
     port = _free_port()
-    command = [MCP_DRIFT, "mock", str(EXAMPLE), "--transport", "http", "--port", str(port)]
+    command = [MCP_UNDERSTUDY, "mock", str(EXAMPLE), "--transport", "http", "--port", str(port)]
     with _listening(command, port):
         yield f"http://127.0.0.1:{port}/mcp"

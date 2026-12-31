@@ -1,50 +1,53 @@
-# mcp-drift
+# mcp-understudy
 
-[![CI](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/quant-vivek/mcp-drift/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/mcp-drift-check)](https://pypi.org/project/mcp-drift-check/)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/mcp-drift-check/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/quant-vivek/mcp-drift/blob/main/LICENSE)
+[![CI](https://github.com/quant-vivek/mcp-understudy/actions/workflows/ci.yml/badge.svg)](https://github.com/quant-vivek/mcp-understudy/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mcp-understudy)](https://pypi.org/project/mcp-understudy/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/mcp-understudy/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/quant-vivek/mcp-understudy/blob/main/LICENSE)
 
-Contract tests for the MCP servers your agent depends on.
+Record an MCP server once. Test your agent against the stand-in, and find out when the real one
+changes.
 
-An agent relies on more of an MCP server than its URL: the parameters of each tool, the shape of
-the results, the safety hints, and the wording that makes the model pick one tool over another.
-A server can change any of these without telling you. Nothing crashes, but the agent starts
-sending arguments that are rejected, misreading results, or following instructions that somebody
-added to a description.
+An understudy learns the part and steps in when the actor is away. `mcp-understudy` does that for
+the MCP servers your agent depends on. It records what a server declares in a JSON file that you
+commit, and then:
 
-`mcp-drift` records what a server declares in a JSON file that you commit, and then:
+- **`mock`** serves that file as a local MCP server, so agent tests run offline and without API keys.
+- **`verify`** compares the live server with the file, and fails your build when it has changed in a
+  way that can break you.
 
-- **`verify`** compares the live server with that file, and fails your build when it has changed in
-  a way that can break you.
-- **`mock`** serves the file as a local MCP server, so agent tests run offline and without API keys.
+The second matters because an agent relies on more of a server than its URL: the parameters of each
+tool, the shape of the results, the safety hints, and the wording that makes the model pick one tool
+over another. A server can change any of these without telling you. Nothing crashes, but the agent
+starts sending arguments that are rejected, misreading results, or following instructions that
+somebody added to a description.
 
 It is a Python command and library. There is no broker or service to run.
 
 ```text
-                      record                             verify
-  ┌────────────┐  ──────────────►  ┌────────────────┐  ◄──────────  ┌────────────┐
-  │ MCP server │   declarations,   │ mcp-drift.json │   compare     │ MCP server │
-  │   (today)  │   sample calls    │  (committed)   │               │ (next week)│
-  └────────────┘                   └───────┬────────┘               └────────────┘
-                                           │ mock                 exit code 0, 1 or 2
-                                           ▼
-                                   ┌────────────────┐  stdio/HTTP   ┌────────────┐
-                                   │  local server  │ ◄───────────► │ your agent │
-                                   └────────────────┘               └────────────┘
+                      record                                  verify
+  ┌────────────┐  ──────────────►  ┌─────────────────────┐  ◄──────────  ┌─────────────┐
+  │ MCP server │   declarations,   │ mcp-understudy.json │    compare    │ MCP server  │
+  │  (today)   │   sample calls    │     (committed)     │               │ (next week) │
+  └────────────┘                   └──────────┬──────────┘               └─────────────┘
+                                              │ mock                  exit code 0, 1 or 2
+                                              ▼
+                                   ┌─────────────────────┐  stdio/HTTP   ┌─────────────┐
+                                   │     local server    │ ◄───────────► │ your agent  │
+                                   └─────────────────────┘               └─────────────┘
 ```
 
 ## Install
 
 ```bash
-pip install mcp-drift-check
+pip install mcp-understudy
 ```
-
-The package is called `mcp-drift-check` on PyPI. The command is `mcp-drift` and the import is
-`mcp_drift`. The PyPI project `mcpdrift` is unrelated.
 
 It needs Python 3.11 or later and works with versions 1 (from 1.24) and 2 of the official `mcp`
 SDK, so it can be installed next to `langchain-mcp-adapters`, which needs version 1.
+
+Version 0.1.0 was called `mcp-drift-check`, with the command `mcp-drift`. Contracts recorded with it
+still work: rename `mcp-drift.json` to `mcp-understudy.json`, or name the file in each command.
 
 ## Quickstart
 
@@ -53,14 +56,14 @@ SDK, so it can be installed next to `langchain-mcp-adapters`, which needs versio
 Name the server by the command that starts it, or by its URL:
 
 ```bash
-mcp-drift record python server.py
+mcp-understudy record python server.py
 ```
 
 ```bash
-mcp-drift record --output search.drift.json https://example.com/mcp
+mcp-understudy record --output search.drift.json https://example.com/mcp
 ```
 
-Without `--output`, the contract is written to `mcp-drift.json`. Commit it.
+Without `--output`, the contract is written to `mcp-understudy.json`. Commit it.
 
 **Options go before the server.** Everything after the first word of a server command is passed on
 to that server.
@@ -68,17 +71,37 @@ to that server.
 To record responses as well, list the calls to make in a [seed file](#seed-files):
 
 ```bash
-mcp-drift record --seed seed.yaml python server.py
+mcp-understudy record --seed seed.yaml python server.py
 ```
 
 ```text
-Recorded weather (1 tool, 2 sample calls) to mcp-drift.json
+Recorded weather (1 tool, 2 sample calls) to mcp-understudy.json
 ```
+
+### Mock
+
+```bash
+mcp-understudy mock mcp-understudy.json
+```
+
+This serves the contract over stdio. For HTTP, at `http://127.0.0.1:8000/mcp`:
+
+```bash
+mcp-understudy mock mcp-understudy.json --transport http --port 8000
+```
+
+- A call that was recorded gets the recorded response. The order of arguments does not matter.
+- Any other valid call gets a made-up response that fits the tool's output schema. It has
+  `"mcp-understudy/synthetic": true` in its `_meta`, and the mock logs it to stderr.
+- A call with invalid arguments gets an error, as it would from a real server.
+
+The repository has a contract to try this with:
+[`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-understudy/blob/main/examples/weather.drift.json).
 
 ### Verify
 
 ```bash
-mcp-drift verify python server.py
+mcp-understudy verify python server.py
 ```
 
 If the server has changed, you see what changed and how much it matters:
@@ -104,26 +127,6 @@ FAILED  3 breaking, 1 warning, 0 info
 | 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
 | 1 | The server has drifted. |
 | 2 | The comparison could not be made: the server is down, the contract is missing, or an option is wrong. |
-
-### Mock
-
-```bash
-mcp-drift mock mcp-drift.json
-```
-
-This serves the contract over stdio. For HTTP, at `http://127.0.0.1:8000/mcp`:
-
-```bash
-mcp-drift mock mcp-drift.json --transport http --port 8000
-```
-
-- A call that was recorded gets the recorded response. The order of arguments does not matter.
-- Any other valid call gets a made-up response that fits the tool's output schema. It has
-  `"mcp-drift/synthetic": true` in its `_meta`, and the mock logs it to stderr.
-- A call with invalid arguments gets an error, as it would from a real server.
-
-The repository has a contract to try this with:
-[`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-drift/blob/main/examples/weather.drift.json).
 
 ## What counts as drift
 
@@ -176,13 +179,13 @@ A server that you start by command does *not* see your environment variables, ap
 as `PATH` and `HOME`. Pass on what it needs by name, which keeps the value out of the command line:
 
 ```bash
-mcp-drift verify --env API_KEY npx -y some-mcp-server
+mcp-understudy verify --env API_KEY npx -y some-mcp-server
 ```
 
 For a remote server, use a header:
 
 ```bash
-mcp-drift verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
+mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
 The contract contains neither the command or URL of the server nor these values.
@@ -205,8 +208,8 @@ async def main() -> None:
         {
             "weather": {
                 "transport": "stdio",
-                "command": "mcp-drift",
-                "args": ["mock", "mcp-drift.json"],
+                "command": "mcp-understudy",
+                "args": ["mock", "mcp-understudy.json"],
             }
         }
     )
@@ -248,13 +251,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install mcp-drift-check
+      - run: pip install mcp-understudy
       - name: Check the server against the contract
         env:
           TOKEN: ${{ secrets.MCP_TOKEN }}
         run: >
-          mcp-drift verify --strict
-          --contract mcp-drift.json
+          mcp-understudy verify --strict
+          --contract mcp-understudy.json
           --header "Authorization: Bearer $TOKEN"
           https://example.com/mcp
 ```
@@ -262,7 +265,7 @@ jobs:
 Leave out `--strict` to fail only on breaking changes. When a change is fine with you, record the
 server again and commit the new contract. The diff shows reviewers what they are agreeing to.
 
-Tests that use only `mcp-drift mock` need no secrets, so they also work on pull requests from forks.
+Tests that use only `mcp-understudy mock` need no secrets, so they also work on pull requests from forks.
 
 ## Use as a library
 
@@ -270,12 +273,12 @@ Tests that use only `mcp-drift mock` need no secrets, so they also work on pull 
 import asyncio
 from pathlib import Path
 
-from mcp_drift import diff_contracts, load_contract
-from mcp_drift.recorder import StdioTarget, record_contract
+from mcp_understudy import diff_contracts, load_contract
+from mcp_understudy.recorder import StdioTarget, record_contract
 
 
 async def main() -> None:
-    baseline = load_contract(Path("mcp-drift.json"))
+    baseline = load_contract(Path("mcp-understudy.json"))
     current = await record_contract(StdioTarget("python", ["server.py"]))
     report = diff_contracts(baseline, current)
     for change in report.changes:
@@ -286,7 +289,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`mcp_drift.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI app.
+`mcp_understudy.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI app.
 
 ## Limits
 
@@ -298,7 +301,7 @@ asyncio.run(main())
   a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as
   breaking. False alarms are possible there; the aim is not to miss a break.
-- MCP safety hints are claims made by the server. `mcp-drift` tells you when they change, not
+- MCP safety hints are claims made by the server. `mcp-understudy` tells you when they change, not
   whether they are true.
 
 ## Development
@@ -327,12 +330,12 @@ To test against version 1 of the SDK, add `"mcp<2"` to the install command. CI r
 
 ### Releasing
 
-1. Set `__version__` in `src/mcp_drift/__init__.py` and merge that to `main`.
+1. Set `__version__` in `src/mcp_understudy/__init__.py` and merge that to `main`.
 2. Publish a GitHub release with a new tag for that version, such as `v0.1.0`.
 
-The [release workflow](https://github.com/quant-vivek/mcp-drift/blob/main/.github/workflows/release.yml)
+The [release workflow](https://github.com/quant-vivek/mcp-understudy/blob/main/.github/workflows/release.yml)
 then runs CI, checks that the tag matches the version, and uploads the package to PyPI.
 
 ## License
 
-[MIT](https://github.com/quant-vivek/mcp-drift/blob/main/LICENSE)
+[MIT](https://github.com/quant-vivek/mcp-understudy/blob/main/LICENSE)

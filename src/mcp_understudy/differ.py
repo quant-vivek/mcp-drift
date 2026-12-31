@@ -22,7 +22,7 @@ from enum import Enum, StrEnum
 from itertools import pairwise
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeGuard, TypeVar
 
-from mcp_drift._schema import (
+from mcp_understudy._schema import (
     ASSERTIONS,
     DEFINITIONS,
     LOWER_BOUNDS,
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel, JsonValue
 
-    from mcp_drift.models import (
+    from mcp_understudy.models import (
         Contract,
         JsonObject,
         PromptArgument,
