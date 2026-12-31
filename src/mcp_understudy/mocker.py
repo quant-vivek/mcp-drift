@@ -22,8 +22,8 @@ from referencing.exceptions import Unresolvable
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from mcp_drift import _sdk
-from mcp_drift._schema import (
+from mcp_understudy import _sdk
+from mcp_understudy._schema import (
     Budget,
     SchemaDocument,
     TooComplexError,
@@ -31,7 +31,7 @@ from mcp_drift._schema import (
     mapping,
     string_list,
 )
-from mcp_drift.models import (
+from mcp_understudy.models import (
     Contract,
     JsonObject,
     ToolCall,
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel, JsonValue
 
-SYNTHETIC_KEY: Final = "mcp-drift/synthetic"
+SYNTHETIC_KEY: Final = "mcp-understudy/synthetic"
 HTTP_PATH: Final = "/mcp"
 
 _LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -137,7 +137,7 @@ class MockServer:
         if uri not in self._resource_uris and not matches_template:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown resource: {uri}")
         logger.warning("resource %s: contents are not recorded, returning a placeholder", uri)
-        contents: JsonObject = {"uri": uri, "text": f"[mcp-drift mock] contents of {uri}"}
+        contents: JsonObject = {"uri": uri, "text": f"[mcp-understudy mock] contents of {uri}"}
         return _sdk.build_result(
             "resources/read", {"contents": [contents], "_meta": {SYNTHETIC_KEY: True}}
         )
@@ -153,7 +153,7 @@ class MockServer:
             message = f"Missing required arguments: {', '.join(missing)}"
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, message)
         logger.warning("prompt %s: messages are not recorded, returning a placeholder", name)
-        text = f"[mcp-drift mock] prompt {name} {json.dumps(arguments, ensure_ascii=False)}"
+        text = f"[mcp-understudy mock] prompt {name} {json.dumps(arguments, ensure_ascii=False)}"
         message_data: JsonObject = {"role": "user", "content": {"type": "text", "text": text}}
         return _sdk.build_result(
             "prompts/get", {"messages": [message_data], "_meta": {SYNTHETIC_KEY: True}}
@@ -207,13 +207,15 @@ class _MockTool:
 
     def _synthesize(self, schema: JsonObject | None) -> JsonObject:
         if schema is None:
-            text = f"[mcp-drift mock] {self._name} has no recorded response for these arguments"
+            text = (
+                f"[mcp-understudy mock] {self._name} has no recorded response for these arguments"
+            )
             return {"content": [{"type": "text", "text": text}], "_meta": {SYNTHETIC_KEY: True}}
         try:
             value = synthesize(schema)
         except SynthesisError as error:
             return _error_result(
-                f"[mcp-drift mock] cannot make up a response for {self._name} ({error}). "
+                f"[mcp-understudy mock] cannot make up a response for {self._name} ({error}). "
                 "Record a sample call with these arguments instead."
             )
         result: JsonObject = {

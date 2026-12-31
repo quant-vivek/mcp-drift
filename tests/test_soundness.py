@@ -14,7 +14,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from helpers import diff_input, diff_output, worst
-from mcp_drift import Severity
+from mcp_understudy import Severity
 
 SCHEMAS_PER_SEED = 300
 

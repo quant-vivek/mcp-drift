@@ -6,11 +6,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from mcp_drift import Change, Contract, DriftReport, Severity, diff_contracts
+from mcp_understudy import Change, Contract, DriftReport, Severity, diff_contracts
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "weather.drift.json"
 SERVER_SCRIPT = Path(__file__).parent / "weather_server.py"
-MCP_DRIFT = str(Path(sys.executable).parent / "mcp-drift")
+MCP_UNDERSTUDY = str(Path(sys.executable).parent / "mcp-understudy")
 
 STRING: dict[str, Any] = {"type": "string"}
 INTEGER: dict[str, Any] = {"type": "integer"}

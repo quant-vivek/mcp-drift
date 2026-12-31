@@ -22,7 +22,7 @@ from helpers import (
     tool,
     worst,
 )
-from mcp_drift import ChangeKind, Contract, Severity, description_drift, diff_contracts
+from mcp_understudy import ChangeKind, Contract, Severity, description_drift, diff_contracts
 
 BREAKING, WARNING, INFO = Severity.BREAKING, Severity.WARNING, Severity.INFO
 

@@ -11,8 +11,8 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import ValidationError
 
-from mcp_drift import _sdk
-from mcp_drift.models import (
+from mcp_understudy import _sdk
+from mcp_understudy.models import (
     Contract,
     JsonObject,
     SampleCall,
@@ -89,7 +89,7 @@ async def record_contract(
     """
     try:
         async with _sdk.connect(
-            _transport(target, timeout), timeout=timeout, client_version=version("mcp-drift-check")
+            _transport(target, timeout), timeout=timeout, client_version=version("mcp-understudy")
         ) as connection:
             return await _record(connection, calls)
     except Exception as error:

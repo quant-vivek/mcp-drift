@@ -1,4 +1,4 @@
-"""Pydantic models for the versioned ``mcp-drift.json`` contract file.
+"""Pydantic models for the versioned ``mcp-understudy.json`` contract file.
 
 This module deliberately does not import the ``mcp`` SDK: a contract means the same
 thing whichever SDK version recorded it or reads it back.
@@ -6,7 +6,7 @@ thing whichever SDK version recorded it or reads it back.
 Two kinds of model live here:
 
 * Models of things the server declares (tools, resources, prompts). They type the fields
-  mcp-drift interprets and keep every other field verbatim, so fields added by later
+  mcp-understudy interprets and keep every other field verbatim, so fields added by later
   protocol revisions are recorded instead of being lost.
 * Models of the contract file itself. They reject unknown fields, so a typo in a
   hand-edited file is an error rather than a silently ignored setting.
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 FORMAT_VERSION: Final = 1
 """Contract format written by this release. Bumped only for incompatible changes."""
 
-DEFAULT_CONTRACT_PATH: Final = Path("mcp-drift.json")
+DEFAULT_CONTRACT_PATH: Final = Path("mcp-understudy.json")
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 
@@ -183,7 +183,7 @@ class ToolCall(_FileSection):
 
 
 class SeedFile(_FileSection):
-    """The calls ``mcp-drift record`` should execute, loaded from a YAML or JSON seed file."""
+    """The calls ``mcp-understudy record`` should execute, loaded from a YAML or JSON seed file."""
 
     calls: list[ToolCall] = Field(min_length=1)
 
@@ -275,7 +275,7 @@ class Contract(_FileSection):
             raise ContractError("not a contract: 'formatVersion' is missing")
         if isinstance(version, bool) or version != FORMAT_VERSION:
             raise ContractError(
-                f"unsupported formatVersion {version!r}: this release of mcp-drift reads "
+                f"unsupported formatVersion {version!r}: this release of mcp-understudy reads "
                 f"version {FORMAT_VERSION}"
             )
         try:
