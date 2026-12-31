@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from typer.testing import CliRunner
 
 from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT, contract, tool
-from mcp_understudy import load_contract, save_contract
-from mcp_understudy.cli import _crop_to_difference, app
+from mcp_understudy import Change, ChangeKind, DriftReport, Severity, load_contract, save_contract
+from mcp_understudy.cli import _crop_to_difference, _report_json, app
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -126,6 +128,85 @@ def test_version() -> None:
     result = run("--version")
     assert result.exit_code == 0
     assert result.output.startswith("mcp-understudy ")
+
+
+# -- verify --json -----------------------------------------------------------------------
+
+
+def test_json_for_an_unchanged_server(recorded: Path) -> None:
+    result = run("verify", "--json", "--strict", "-c", recorded, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "formatVersion": 1,
+        "failed": False,
+        "exitCode": 0,
+        "counts": {"breaking": 0, "warning": 0, "info": 0},
+        "changes": [],
+    }
+
+
+def test_json_lists_every_field_of_every_change(tmp_path: Path) -> None:
+    before = _write(tmp_path / "before.json", tool(description="One two three."), tool("gone"))
+    after = _write(tmp_path / "after.json", tool(description="One two four."))
+    verify = ("verify", "--json", "-c", before)
+    mock = (MCP_UNDERSTUDY, "mock", after)
+    result = run(*verify, *mock)
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    assert (report["failed"], report["exitCode"]) == (True, 1)
+    assert report["counts"]["breaking"] == 1
+    assert report["counts"]["warning"] == 1
+    assert sum(report["counts"].values()) == len(report["changes"])
+    assert all(set(c) == {field.name for field in fields(Change)} for c in report["changes"])
+    removed, reworded = report["changes"][:2]
+    assert (removed["severity"], removed["kind"], removed["name"]) == (
+        "breaking",
+        "removed",
+        "gone",
+    )
+    assert (reworded["before"], reworded["after"]) == ("One two three.", "One two four.")
+    assert 0 < reworded["drift"] < 1
+
+
+def test_json_follows_strict_and_the_description_threshold(tmp_path: Path) -> None:
+    before = _write(tmp_path / "before.json", tool(description="Returns one two three four."))
+    after = _write(tmp_path / "after.json", tool(description="Returns one two three five."))
+    mock = (MCP_UNDERSTUDY, "mock", after)
+    for options, code in (
+        ((), 0),
+        (("--strict",), 1),
+        (("--strict", "--description-threshold", "0.9"), 0),
+    ):
+        result = run("verify", "--json", "-c", before, *options, *mock)
+        report = json.loads(result.stdout)
+        assert (result.exit_code, report["exitCode"], report["failed"]) == (code, code, bool(code))
+
+
+def test_json_leaves_stdout_empty_when_the_comparison_fails(tmp_path: Path) -> None:
+    result = run("verify", "--json", "-c", tmp_path / "missing.json", "server")
+    assert (result.exit_code, result.stdout) == (2, "")
+    assert "cannot read" in result.stderr
+
+
+def test_json_is_harmless_and_lossless_for_hostile_text() -> None:
+    # Escape sequences, invisible characters, a lone surrogate, and the ``##`` that starts a
+    # command in the logs of GitHub Actions and Azure Pipelines, wherever it is on the line.
+    text = (
+        "\x1b[2J \x7f \x9b \u200b \u3164 \U000e0041 \ud800 \n::error::x\r##[error] ###vso[x] \\##"
+    )
+    change = Change(
+        Severity.INFO, ChangeKind.ADDED, "tool", text, text, text, {text: [text]}, float("nan")
+    )
+    output = _report_json(DriftReport((change,)), exit_code=0)
+    assert output.replace("\n", "").isprintable()
+    assert output.isascii()
+    assert "##" not in output
+    assert not any(line.lstrip().startswith("::") for line in output.splitlines())
+
+    (shown,) = json.loads(output, parse_constant=pytest.fail)["changes"]
+    assert [shown["name"], shown["path"], shown["message"]] == [text] * 3
+    assert shown["before"] == {text: [text]}
+    assert shown["after"] == "NaN"  # JSON has no such number.
 
 
 # -- record ------------------------------------------------------------------------------
