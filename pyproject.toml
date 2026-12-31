@@ -3,7 +3,8 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "mcp-drift"
+# PyPI does not allow "mcp-drift", because of the existing project "mcpdrift".
+name = "mcp-drift-check"
 dynamic = ["version"]
 description = "Contract testing, schema-drift detection and offline mocking for Model Context Protocol (MCP) servers."
 readme = "README.md"
