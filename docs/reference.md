@@ -125,6 +125,23 @@ one fails after a minute:
 - `verify --replay` sends these calls to the live server too. It ignores the delay.
 - Versions up to 0.2.4 refuse a contract with `delaySeconds`.
 
+The mock logs delayed calls to stderr. Here a client gave up on page two without cancelling it, and
+the late reply was sent while the call for page three was waiting:
+
+```text
+mcp-understudy: tool list_orders: waiting 3s before answering {"cursor": "page-2"}
+mcp-understudy: tool list_orders: waiting 4s before answering {"cursor": "page-3"}
+mcp-understudy: tool list_orders: answering {"cursor": "page-2"} after 3s
+mcp-understudy: tool list_orders: answering {"cursor": "page-3"} after 4s
+```
+
+Many clients cancel a call when they give up on it, as version 2 of the Python SDK does. The mock then
+never sends the late reply, and logs this in place of the third line:
+
+```text
+mcp-understudy: tool list_orders: not answering {"cursor": "page-2"}, cancelled or disconnected
+```
+
 ## Verify
 
 ```bash

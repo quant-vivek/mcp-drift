@@ -414,6 +414,7 @@ def mock(
     """Serve a contract file as a local MCP server, without the real one."""
     # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
     logging.basicConfig(level=logging.WARNING, format="mcp-understudy: %(message)s")
+    logging.getLogger("mcp_understudy").setLevel(logging.INFO)
     # Version 1 of the SDK logs a traceback here whenever an HTTP client simply disconnects.
     logging.getLogger("mcp.server.streamable_http").setLevel(logging.CRITICAL)
     try:

@@ -6,7 +6,7 @@ import itertools
 import json
 import subprocess
 import time
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from functools import partial
 from http.client import HTTPConnection
 from typing import TYPE_CHECKING, Any
@@ -24,7 +24,7 @@ from mcp_understudy.models import ToolCall
 from mcp_understudy.recorder import HttpTarget, StdioTarget, Target, record_contract
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
 
 STDIO_MOCK = StdioTarget(MCP_UNDERSTUDY, ("mock", str(EXAMPLE)))
@@ -112,43 +112,95 @@ async def test_delayed_sample_keeps_only_its_own_caller_waiting(
     assert time.monotonic() - stopping < 20
 
 
-def test_late_reply_does_not_reach_the_call_after_it(tmp_path: Path) -> None:
-    """A client that gave up on a call without cancelling it still gets that reply later on."""
+@contextmanager
+def _raw_mock(path: Path, log: Path) -> Iterator[subprocess.Popen[str]]:
+    """A mock to talk to by hand: a client of the SDK may cancel a call, or hide a late reply."""
+    client = {"name": "test", "version": "1"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+    with (
+        log.open("w", encoding="utf-8") as stderr,
+        subprocess.Popen(
+            [MCP_UNDERSTUDY, "mock", str(path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            encoding="utf-8",
+        ) as mock,
+    ):
+        _send(mock, id=0, method="initialize", params=hello)
+        _receive(mock)
+        _send(mock, method="notifications/initialized")
+        yield mock
+
+
+def _send(mock: subprocess.Popen[str], **message: object) -> None:
+    assert mock.stdin is not None
+    mock.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+    mock.stdin.flush()
+
+
+def _send_call(mock: subprocess.Popen[str], call_id: int, page: str) -> None:
+    params = {"name": "t", "arguments": {"page": page}}
+    _send(mock, id=call_id, method="tools/call", params=params)
+
+
+def _receive(mock: subprocess.Popen[str]) -> dict[str, Any]:
+    assert mock.stdout is not None
+    reply: dict[str, Any] = json.loads(mock.stdout.readline())
+    return reply
+
+
+def _save_pages(path: Path, **delays: float) -> None:
+    """Save a contract with a call for each page, which answers with the name of the page."""
     samples = [
         {
             "tool": "t",
-            "arguments": {"call": name},
-            "response": {"content": [{"type": "text", "text": name}]},
+            "arguments": {"page": page},
+            "response": {"content": [{"type": "text", "text": page}]},
             "delaySeconds": delay,
         }
-        for name, delay in (("first", 0.5), ("second", 1.5))
+        for page, delay in delays.items()
     ]
-    path = tmp_path / "slow.json"
     save_contract(contract(tools=[tool()], samples=samples), path)
-    client = {"name": "test", "version": "1"}
-    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
-    # Written by hand, because a client of the SDK may cancel the call, or hide the late reply.
-    messages: list[dict[str, Any]] = [
-        {"id": 0, "method": "initialize", "params": hello},
-        {"method": "notifications/initialized"},
-        {"id": 1, "method": "tools/call", "params": {"name": "t", "arguments": {"call": "first"}}},
-        {"id": 2, "method": "tools/call", "params": {"name": "t", "arguments": {"call": "second"}}},
-    ]
-    with subprocess.Popen(
-        [MCP_UNDERSTUDY, "mock", str(path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        encoding="utf-8",
-    ) as mock:
-        assert mock.stdin is not None
-        assert mock.stdout is not None
-        for message in messages:
-            mock.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-            mock.stdin.flush()
-        _, *replies = (json.loads(mock.stdout.readline()) for _ in range(3))
+
+
+def test_late_reply_does_not_reach_the_call_after_it(tmp_path: Path) -> None:
+    """A client that gave up on a call without cancelling it still gets that reply later on."""
+    path, log = tmp_path / "slow.json", tmp_path / "log.txt"
+    _save_pages(path, first=0.5, second=1.5)
+    with _raw_mock(path, log) as mock:
+        _send_call(mock, 1, "first")
+        _send_call(mock, 2, "second")
+        replies = [_receive(mock), _receive(mock)]
     assert [(reply["id"], reply["result"]["content"][0]["text"]) for reply in replies] == [
         (1, "first"),
         (2, "second"),
+    ]
+    # Shows that the first reply went out while the second call was waiting.
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        'mcp-understudy: tool t: waiting 0.5s before answering {"page": "first"}',
+        'mcp-understudy: tool t: waiting 1.5s before answering {"page": "second"}',
+        'mcp-understudy: tool t: answering {"page": "first"} after 0.5s',
+        'mcp-understudy: tool t: answering {"page": "second"} after 1.5s',
+    ]
+
+
+def test_log_says_when_a_delayed_call_is_cancelled(tmp_path: Path) -> None:
+    path, log = tmp_path / "slow.json", tmp_path / "log.txt"
+    _save_pages(path, slow=60, quick=0, short=0.5)
+    with _raw_mock(path, log) as mock:
+        _send_call(mock, 1, "slow")
+        _send_call(mock, 2, "quick")
+        assert _receive(mock)["id"] == 2  # So the slow call is waiting by now.
+        _send(mock, method="notifications/cancelled", params={"requestId": 1})
+        _send_call(mock, 3, "short")
+        while (reply := _receive(mock))["id"] != 3:
+            assert "result" not in reply  # Version 1 of the SDK confirms with an error.
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        'mcp-understudy: tool t: waiting 60s before answering {"page": "slow"}',
+        'mcp-understudy: tool t: not answering {"page": "slow"}, cancelled or disconnected',
+        'mcp-understudy: tool t: waiting 0.5s before answering {"page": "short"}',
+        'mcp-understudy: tool t: answering {"page": "short"} after 0.5s',
     ]
 
 
