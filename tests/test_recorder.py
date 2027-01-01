@@ -249,15 +249,18 @@ async def test_lines_that_are_no_messages_do_not_matter() -> None:
 
 
 async def test_a_failure_shows_what_the_server_wrote() -> None:
-    usage = "Usage: my-server <command>\r\n\n\tserver\x1b[0m  Start\n" + '{"error": "no key"}\n'
+    usage = (
+        "Usage: my-server <command>\r\n\n\t\x1b[1mserver\x1b[0m\x1b[2J  Start\n"
+        + '{"error": "no key"}\n'
+    )
     with pytest.raises(RecordError) as caught:
         await record_contract(_printing(usage))
     _, _, shown = str(caught.value).partition("onnection closed")
     assert shown.splitlines() == [
         ". The server wrote this to stdout, which is not MCP:",
-        "  > Usage: my-server <command>",
-        "  >         server\\u001b[0m  Start",
-        '  > {"error": "no key"}',
+        "  | Usage: my-server <command>",
+        "  |         server\\u001b[2J  Start",
+        '  | {"error": "no key"}',
     ]
 
 
@@ -267,14 +270,17 @@ async def test_a_failure_shows_only_the_start_of_a_long_output() -> None:
     lines = str(caught.value).splitlines()
     assert len(lines) < 12
     assert max(map(len, lines)) < 250
-    assert lines[-1] == "  > …"
+    assert lines[-1] == "  | …"
 
 
 async def test_a_server_that_goes_away_later_shows_what_it_wrote() -> None:
     script = RAW_SERVER_SCRIPT.read_text().replace(
         "return _call(", "print('out of memory', flush=True); sys.exit("
     )
-    with pytest.raises(RecordError, match=r"(?s)onnection closed.*  > out of memory$"):
+    with pytest.raises(
+        RecordError,
+        match=r"(?s)onnection closed.*  \| out of memory\n.* stderr at the end:\n  \| echo$",
+    ):
         await record_contract(
             StdioTarget(sys.executable, ("-c", script)), calls=[ToolCall(tool="echo")]
         )
@@ -309,7 +315,64 @@ async def test_credentials_of_a_command_are_hidden(args: list[str], env: dict[st
     )
     with pytest.raises(RecordError) as caught:
         await record_contract(_printing(f"Error: {hidden} is no valid key\n", *args, env=env))
-    assert str(caught.value).endswith("  > Error: *** is no valid key")
+    assert str(caught.value).endswith("  | Error: *** is no valid key")
+
+
+def _complaining(text: str, *args: str) -> StdioTarget:
+    """A server that only writes a text to stderr. Its command does not show that text."""
+    script = f"import sys; sys.stderr.buffer.write(bytes.fromhex('{text.encode().hex()}'))"
+    return StdioTarget(sys.executable, ("-c", script, *args))
+
+
+async def test_a_failure_shows_the_end_of_stderr(capfd: pytest.CaptureFixture[str]) -> None:
+    text = "line\n" * 50 + "\x1b[31mError\x1b[0m:\tthe key x-hidden-key\x07 is not valid\n\n"
+    with pytest.raises(RecordError) as caught:
+        await record_contract(_complaining(text, "--api-key", "x-hidden-key"))
+    first, *lines = str(caught.value).splitlines()
+    assert first.endswith("onnection closed. The server wrote this to stderr at the end:")
+    assert lines == ["  | line"] * 19 + ["  | Error:  the key ***\\u0007 is not valid"]
+    assert capfd.readouterr() == ("", "")
+
+
+async def test_a_failure_keeps_the_file_names_in_stderr(tmp_path: Path) -> None:
+    script = tmp_path / "my_server.py"
+    script.write_text("raise ValueError('no key')")
+    with pytest.raises(RecordError) as caught:
+        await record_contract(StdioTarget(sys.executable, (str(script),)))
+    assert f'File "{script}", line 1' in str(caught.value)
+    assert str(caught.value).endswith("  | ValueError: no key")
+
+
+@pytest.mark.parametrize("waits_for", ["start", "tools/list"])
+async def test_stderr_is_passed_on_while_the_server_lets_us_wait(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, waits_for: str
+) -> None:
+    monkeypatch.setattr(_sdk, "_PATIENCE", 0.5)
+    target = _rude("login")
+    if waits_for == "tools/list":
+        login = f"print({rude_server.LOGIN!r}, file=sys.stderr, flush=True)"
+        # The link was there before the first answer, but the login is needed only now.
+        script = RAW_SERVER_SCRIPT.read_text().replace(
+            "return _tools(",
+            "print('Waiting', file=sys.stderr, flush=True); __import__('time').sleep(2)\n"
+            "            return _tools(",
+        )
+        script = script.replace("def main() -> None:", f"{login}\n\ndef main() -> None:")
+        target = StdioTarget(sys.executable, ("-c", script))
+    assert (await record_contract(target)).tools
+    expected = [rude_server.LOGIN, *(["Waiting"] if waits_for == "tools/list" else [])]
+    assert capsys.readouterr().err.splitlines() == expected
+
+
+async def test_what_was_passed_on_is_not_repeated(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_sdk, "_PATIENCE", 0.2)
+    with pytest.raises(RecordError, match=r"--timeout to wait longer$"):
+        await record_contract(
+            _rude("login"), timeout=1, protocol_version=raw_server.HANDSHAKE_VERSION
+        )
+    assert capsys.readouterr().err == f"{rude_server.LOGIN}\n"
 
 
 async def test_a_timeout_says_what_to_do() -> None:

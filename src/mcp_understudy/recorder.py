@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from importlib.metadata import version
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar
 from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
@@ -25,12 +26,10 @@ from mcp_understudy.models import (
     ToolCall,
     ToolResponse,
     describe_validation_error,
-    escape_invisible,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Collection, Mapping, Sequence
-    from pathlib import Path
     from urllib.parse import SplitResult
 
     from pydantic import JsonValue
@@ -180,7 +179,7 @@ async def _with_connection(
 ) -> _T:
     """Connect, run the action, and turn whatever goes wrong into a ``RecordError``."""
     http_errors = _sdk.HttpErrors()
-    output = _sdk.StrayOutput()
+    output = _sdk.ServerOutput()
     each, first = timeout or DEFAULT_TIMEOUT, timeout or _default_start_timeout(target)
 
     def explain(error: BaseException) -> str:
@@ -216,7 +215,7 @@ async def _with_connection(
             detail = f"unexpected answer from the server:\n{describe_validation_error(cause)}"
         else:
             detail = explain(cause)
-        if isinstance(target, StdioTarget) and (not is_connected or _is_gone(cause)):
+        if isinstance(target, StdioTarget) and (not is_connected or _got_no_answer(cause)):
             detail += _describe_output(output, target)
         # The errors behind this one often have the whole URL in them, and a traceback shows them.
         origin = None if isinstance(target, HttpTarget) else error
@@ -228,22 +227,28 @@ def _default_start_timeout(target: Target) -> float:
     return DEFAULT_START_TIMEOUT if isinstance(target, StdioTarget) else DEFAULT_TIMEOUT
 
 
-def _is_gone(error: BaseException) -> bool:
-    """Whether the reason for an error is that the server went away."""
-    return any(_sdk.is_connection_closed(item) for item in (error, error.__cause__) if item)
+def _got_no_answer(error: BaseException) -> bool:
+    """Whether the reason for an error is that the server went away or took too long."""
+    causes = [item for item in (error, error.__cause__) if item is not None]
+    return any(_sdk.is_connection_closed(item) or _sdk.is_timeout(item) for item in causes)
 
 
-def _describe_output(output: _sdk.StrayOutput, target: StdioTarget) -> str:
-    """Show what a server wrote instead of messages, which often says why it failed."""
-    if not output.lines:
-        return ""
-    lines = []
-    for raw in output.lines:
-        line = escape_invisible(_hide_credentials(raw, target).rstrip().expandtabs())
-        lines.append(line if len(line) <= _MAX_LINE else f"{line[:_MAX_LINE]}…")
-    if output.has_more:
-        lines.append("…")
-    return "\n  > ".join((". The server wrote this to stdout, which is not MCP:", *lines))
+def _describe_output(output: _sdk.ServerOutput, target: StdioTarget) -> str:
+    """Show what a server wrote besides messages, which often says why it failed."""
+
+    def show(title: str, lines: list[str]) -> str:
+        shown = [_sdk.readable(_hide_credentials(line, target)) for line in lines]
+        shown = [line if len(line) <= _MAX_LINE else f"{line[:_MAX_LINE]}…" for line in shown]
+        return "\n  | ".join((title, *shown))
+
+    parts = []
+    if output.stray:
+        more = ["…"] if output.has_more_stray else []
+        title = "The server wrote this to stdout, which is not MCP:"
+        parts.append(show(title, output.stray + more))
+    if output.log:
+        parts.append(show("The server wrote this to stderr at the end:", output.log))
+    return ". " + "\n".join(parts) if parts else ""
 
 
 def _explain_timeout(target: Target, seconds: float, is_connected: bool) -> str:
@@ -310,6 +315,8 @@ def _credentials_of_command(target: StdioTarget) -> set[str]:
             value = word
             if follows_option:
                 found.add(word)
+            elif _names_a_file(word, target.cwd):  # Errors are hard to understand without it.
+                continue
         follows_option = False
         # Shorter ones are more likely to be words, like "server" or "stdio".
         parts = (value, *re.split(r"[\s:=@?&]+", value))
@@ -317,6 +324,13 @@ def _credentials_of_command(target: StdioTarget) -> set[str]:
         if user_info := re.search("://([^/]*)@", value):
             found |= {user_info[1], *user_info[1].split(":", 1)}
     return found
+
+
+def _names_a_file(word: str, cwd: str | None) -> bool:
+    try:
+        return Path(cwd or "", word).exists()
+    except (OSError, ValueError):  # Python raises these for names that no file can have.
+        return False
 
 
 def _credentials_of_url(target: HttpTarget) -> set[str]:
@@ -399,7 +413,7 @@ _SeedLoader.yaml_implicit_resolvers = {
 
 
 def _transport(
-    target: Target, timeout: float, errors: _sdk.HttpErrors, output: _sdk.StrayOutput
+    target: Target, timeout: float, errors: _sdk.HttpErrors, output: _sdk.ServerOutput
 ) -> _sdk.Transport:
     if isinstance(target, StdioTarget):
         return _sdk.stdio_transport(

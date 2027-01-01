@@ -10,16 +10,27 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    closing,
+    contextmanager,
+    suppress,
+)
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
 from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import anyio
 from pydantic import AnyUrl, BaseModel, ConfigDict, ValidationError
+
+from mcp_understudy.models import escape_invisible
 
 if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
@@ -46,6 +57,10 @@ _STAND_INS_FOR_STATUS: Final = frozenset(
 )
 
 _MAX_STRAY_LINES: Final = 8
+_MAX_LOG_LINES: Final = 20
+
+_PATIENCE: Final = 3.0
+"""Seconds without an answer after which the user gets to see what the server wrote to stderr."""
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
@@ -170,13 +185,16 @@ def says_only_status(error: BaseException) -> bool:
 
 
 @dataclass(slots=True)
-class StrayOutput:
-    """Keeps the first lines that a server wrote to stdout although they are not messages."""
+class ServerOutput:
+    """What a server started by command wrote that is not a message."""
 
-    lines: list[str] = field(default_factory=list, init=False)
-    has_more: bool = field(default=False, init=False)
+    stray: list[str] = field(default_factory=list, init=False)
+    """The first lines on stdout, where only messages belong."""
+    has_more_stray: bool = field(default=False, init=False)
+    log: list[str] = field(default_factory=list, init=False)
+    """The last lines on stderr that the user has not seen yet, once the server has gone."""
 
-    def add(self, error: Exception) -> None:
+    def add_stray(self, error: Exception) -> None:
         """Take the line out of the error that the SDK made of it."""
         if not isinstance(error, ValidationError):
             return
@@ -184,10 +202,58 @@ class StrayOutput:
         line = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         if not line.strip():
             return
-        if len(self.lines) < _MAX_STRAY_LINES:
-            self.lines.append(line)
+        if len(self.stray) < _MAX_STRAY_LINES:
+            self.stray.append(line)
         else:
-            self.has_more = True
+            self.has_more_stray = True
+
+
+class _ServerLog:
+    """The stderr of a server, which is held back for as long as the server answers.
+
+    Many servers log a lot there that means nothing to the user. But some ask for something, such
+    as to open a link to log in, and do not answer before that is done.
+    """
+
+    def __init__(self, folder: str) -> None:
+        path = Path(folder) / "stderr"
+        self.file = path.open("wb")
+        self._reader = path.open("rb")
+        self._held = b""
+        self._held_since = 0.0
+
+    def close(self) -> None:
+        self.file.close()
+        self._reader.close()
+
+    def on_answer(self) -> None:
+        """Start to wait anew, and keep only the end of what was written so far."""
+        self._held = b"".join(line + b"\n" for line in self.last_lines())
+        self._held_since = anyio.current_time()
+
+    def last_lines(self) -> list[bytes]:
+        self._read()
+        return [line for line in self._held.splitlines() if line.strip()][-_MAX_LOG_LINES:]
+
+    async def pass_on_while_waiting(self) -> None:
+        while True:
+            await anyio.sleep(_PATIENCE / 10)
+            self._read()
+            if self._held and anyio.current_time() - self._held_since >= _PATIENCE:
+                text = self._held.decode(errors="replace")
+                print(*map(readable, text.splitlines()), sep="\n", file=sys.stderr, flush=True)
+                self._held = b""
+
+    def _read(self) -> None:
+        new = self._reader.read()
+        if new and not self._held:
+            self._held_since = anyio.current_time()
+        self._held += new
+
+
+def readable(line: str) -> str:
+    """A line as it can be shown: without colours, and with other control characters as escapes."""
+    return escape_invisible(re.sub(r"\x1b\[[\d;]*m", "", line).expandtabs().rstrip())
 
 
 class _RawResult(BaseModel):
@@ -245,23 +311,41 @@ async def stdio_transport(
     args: list[str],
     env: Mapping[str, str],
     cwd: str | None,
-    output: StrayOutput | None = None,
+    output: ServerOutput | None = None,
 ) -> AsyncIterator[Any]:
     """Start a server as a subprocess. ``env`` is added to a minimal default environment."""
+    output = output or ServerOutput()
     stdio: Any = import_module("mcp.client.stdio")
     # Version 1 would end the connection at the first byte that is not UTF-8. Version 2 does not.
     options = {} if IS_V2 else {"encoding_error_handler": "replace"}
     parameters = stdio.StdioServerParameters(
         command=command, args=args, env=dict(env), cwd=cwd, **options
     )
-    with _without_default_logging():
-        async with _relay(stdio.stdio_client(parameters), output or StrayOutput()) as streams:
-            yield streams
+    with (
+        _without_default_logging(),
+        # On Windows, a file cannot be deleted while a process that stayed behind has it open.
+        TemporaryDirectory(prefix="mcp-understudy-", ignore_cleanup_errors=True) as folder,
+        closing(_ServerLog(folder)) as log,
+    ):
+        transport = stdio.stdio_client(parameters, errlog=log.file)
+        try:
+            async with (
+                _relay(transport, output.add_stray, log.on_answer) as streams,
+                anyio.create_task_group() as tasks,
+            ):
+                tasks.start_soon(log.pass_on_while_waiting)
+                yield streams
+                tasks.cancel_scope.cancel()
+        finally:
+            output.log = [line.decode(errors="replace") for line in log.last_lines()]
 
 
 @asynccontextmanager
 async def _relay(
-    transport: Transport, output: StrayOutput | None = None, end: anyio.Event | None = None
+    transport: Transport,
+    on_stray: Callable[[Exception], None] | None = None,
+    on_answer: Callable[[], None] | None = None,
+    end: anyio.Event | None = None,
 ) -> AsyncIterator[Any]:
     """Stand between a transport and the session, and read until the transport has closed.
 
@@ -270,7 +354,8 @@ async def _relay(
 
     Args:
         transport: What to connect to.
-        output: Takes what is not a message. Without it, the session gets that too.
+        on_stray: Takes what is not a message. Without it, the session gets that too.
+        on_answer: Called whenever the server has answered a request.
         end: Ends the session when set, as if the server had closed the connection.
     """
     send, receive = anyio.create_memory_object_stream[Any](0)
@@ -279,9 +364,11 @@ async def _relay(
         async with source, send:
             with suppress(anyio.ClosedResourceError):  # The transport has closed.
                 async for message in source:
-                    if output is not None and isinstance(message, Exception):
-                        output.add(message)
+                    if on_stray is not None and isinstance(message, Exception):
+                        on_stray(message)
                         continue
+                    if on_answer is not None and _is_answer(message):
+                        on_answer()
                     with suppress(anyio.BrokenResourceError):  # The session has ended.
                         await send.send(message)
 
@@ -297,6 +384,12 @@ async def _relay(
                 tasks.start_soon(wait_for, end)
             yield receive, write
         tasks.cancel_scope.cancel()
+
+
+def _is_answer(item: Any) -> bool:
+    """Whether an item from a transport is an answer, and not a request or a notification."""
+    message = getattr(item, "message", None)
+    return not hasattr(getattr(message, "root", message), "method")
 
 
 @asynccontextmanager
