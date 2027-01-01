@@ -289,9 +289,7 @@ def test_verify_with_the_contract_as_target(
 ) -> None:
     for target in ((recorded, *SERVER), (recorded,)):
         result = run("verify", *target)
-        assert result.exit_code == 2, result.output
-        text = " ".join(result.output.replace("│", " ").split())
-        assert "To compare with it, use --contract" in text
+        _assert_one_line_error(result, "To compare with it, use --contract")
     # Only a file that is there can have been meant as the contract.
     monkeypatch.chdir(tmp_path)
     result = run("verify", "-c", recorded, "missing.json")

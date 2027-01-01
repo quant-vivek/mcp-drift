@@ -320,7 +320,7 @@ def verify(
 ) -> None:
     """Compare a live MCP server with a contract file. Exits with 1 if it has drifted."""
     if target[0].endswith(".json") and shutil.which(target[0]) is None and _is_file(target[0]):
-        raise typer.BadParameter(
+        _fail(
             f"{target[0]!r} is a file and not a server. To compare with it, use --contract "
             "before the server."
         )
