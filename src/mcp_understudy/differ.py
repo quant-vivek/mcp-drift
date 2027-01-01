@@ -284,6 +284,8 @@ class _Finding:
         )
 
 
+_Unions: TypeAlias = tuple[list["JsonObject"], list["JsonObject"]]
+
 # Generous for real tools. It stops a hostile or generated schema from hanging a CI job.
 _MAX_STEPS: Final = 150_000
 
@@ -291,7 +293,10 @@ _MAX_STEPS: Final = 150_000
 # taken apart, and then the other side may well have one that could.
 _UNCLEAR_ALONE: Final = frozenset({"minContains", "allOf", "anyOf", "oneOf"})
 
-_SAFE_INTEGERS: Final = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
+# Beyond this, many languages do not read whole numbers in JSON exactly.
+_MAX_EXACT_INTEGER: Final = 2**53 - 1
+
+_MAX_IN_MESSAGE: Final = 5
 
 _ZERO_IS_NO_BOUND: Final = frozenset({"minLength", "minItems", "minProperties"})
 
@@ -486,6 +491,10 @@ class _SchemaDiffer:
 
         findings: list[_Finding] = []
         unmatched_old, unmatched_new = self._match_unchanged(olds, news, path)
+        # A schema without a type covers all options of the other side, so the only change that is
+        # reported is that from or to one of them. It has to speak for the others as well.
+        is_open = any(len(side) == 1 and "type" not in side[0] for side in (olds, news))
+        unions = (olds, news) if is_open else None
 
         # Pair up what is left by similarity, so that one edited branch is reported as an
         # edit instead of as a removal plus an addition.
@@ -494,7 +503,7 @@ class _SchemaDiffer:
             for i in unmatched_old
             for j in unmatched_new
             if _comparable(olds[i], news[j])
-            for changes in [self._diff_branch(olds[i], news[j], path)]
+            for changes in [self._diff_branch(olds[i], news[j], path, unions)]
         ]
         for _, i, j, changes in sorted(candidates, key=lambda candidate: candidate[:3]):
             if i in unmatched_old and j in unmatched_new:
@@ -557,7 +566,10 @@ class _SchemaDiffer:
 
     # -- a single branch ----------------------------------------------------------------
 
-    def _diff_branch(self, old: JsonObject, new: JsonObject, path: str) -> list[_Finding]:
+    def _diff_branch(
+        self, old: JsonObject, new: JsonObject, path: str, unions: _Unions | None = None
+    ) -> list[_Finding]:
+        """Compare two branches. ``unions`` are named in place of them if their types differ."""
         self._budget.spend()
         findings = list(self._diff_annotations(old, new, path))
         # Recursive schemas lead back to a pair that is already being compared. Its
@@ -566,28 +578,25 @@ class _SchemaDiffer:
         if key not in self._in_progress:
             self._in_progress.add(key)
             try:
-                findings.extend(self._diff_assertions(old, new, path))
+                findings.extend(self._diff_assertions(old, new, path, unions or ([old], [new])))
             finally:
                 self._in_progress.remove(key)
         return findings
 
-    def _diff_assertions(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
+    def _diff_assertions(
+        self, old: JsonObject, new: JsonObject, path: str, unions: _Unions
+    ) -> Iterator[_Finding]:
         old_type, new_type = old.get("type"), new.get("type")
         if old_type != new_type:
             effect = _type_effect(old_type, new_type)
-            before, after = _branch_label(old), _branch_label(new)
-            message = f"type changed from {before} to {after}"
-            yield _Finding(effect, path, message, before, after)
+            shortened = [_union_label(union, _MAX_IN_MESSAGE) for union in unions]
+            message = f"type changed from {shortened[0]} to {shortened[1]}"
+            yield _Finding(effect, path, message, _union_label(unions[0]), _union_label(unions[1]))
             untyped = old if old_type is None else new
             if effect is _Effect.INCOMPATIBLE or not assertions(untyped):
                 return
-            if (old_type, new_type) == ("number", "integer"):
-                # Some libraries add these to every integer. They say nothing more than the type.
-                new = {
-                    key: value
-                    for key, value in new.items()
-                    if key in old or key not in _SAFE_INTEGERS or value != _SAFE_INTEGERS[key]
-                }
+        if "integer" in (old_type, new_type):
+            old, new = _without_idle_bounds(old), _without_idle_bounds(new)
 
         yield from self._diff_enum(old, new, path)
         yield from self._diff_bounds(old, new, path)
@@ -644,6 +653,14 @@ class _SchemaDiffer:
                 before, after = before or None, after or None
             if before is None and after is None:
                 continue
+            if keyword == "propertyNames":
+                names = old.get(keyword, {}), new.get(keyword, {})
+                before = None if self._old.allows_any_name(names[0]) else before
+                after = None if self._new.allows_any_name(names[1]) else after
+                if before is None and after is None:
+                    notes = self._old.resolve(names[0]) or {}, self._new.resolve(names[1]) or {}
+                    yield from self._diff_annotations(*notes, _join(path, keyword))
+                    continue
             kind = ChangeKind.SCHEMA
             message = _describe_change(keyword, before is not None, after is not None)
             if before is not None and after is not None:
@@ -812,6 +829,17 @@ def _type_effect(old: JsonValue, new: JsonValue) -> _Effect:
     return _Effect.INCOMPATIBLE
 
 
+def _without_idle_bounds(node: JsonObject) -> JsonObject:
+    """Leave out the bounds that rule out no whole number which JSON passes on exactly.
+
+    Some libraries write them for every integer. They say nothing more than the type does.
+    """
+    low, high = node.get("minimum"), node.get("maximum")
+    idle = {"minimum"} if is_number(low) and low <= -_MAX_EXACT_INTEGER else set()
+    idle |= {"maximum"} if is_number(high) and high >= _MAX_EXACT_INTEGER else set()
+    return {key: value for key, value in node.items() if key not in idle}
+
+
 def _comparable(first: JsonObject, second: JsonObject) -> bool:
     """Whether two union branches could be versions of each other."""
     a, b = first.get("type"), second.get("type")
@@ -869,8 +897,12 @@ def _branch_label(branch: JsonObject) -> str:
     return name if isinstance(name, str) else "any value"
 
 
-def _union_label(branches: Iterable[JsonObject]) -> str:
-    return " | ".join(dict.fromkeys(_branch_label(branch) for branch in branches))
+def _union_label(branches: Iterable[JsonObject], most: int | None = None) -> str:
+    """Name all branches, or only the first ones if there are more than ``most``."""
+    labels = list(dict.fromkeys(_branch_label(branch) for branch in branches))
+    if most is not None and len(labels) > most:
+        labels[most:] = [f"… ({len(labels)} in total)"]
+    return " | ".join(labels)
 
 
 # --------------------------------------------------------------------------------------

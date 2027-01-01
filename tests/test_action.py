@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT, contract, tool
+from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT, STRING, contract, obj, tool
 from mcp_understudy import save_contract
 
 if TYPE_CHECKING:
@@ -223,17 +223,56 @@ def test_log_that_the_console_cannot_show(act: Callable[..., Outcome], tmp_path:
 def test_long_reports_are_cut(act: Callable[..., Outcome], tmp_path: Path) -> None:
     # GitHub drops a summary of more than 1 MiB.
     shared = "word " * 200
-    before = _write(tmp_path / "before.json", tool(description=f"{shared}before"))
-    names = [f"tool{number}{'|' * 5000}" for number in range(150)]
-    after = _write(tmp_path / "after.json", tool(description=f"{shared}after"), *map(tool, names))
+    before = _write(tmp_path / "before.json", tool("a", description=f"{shared}before"), tool())
+    names = [f"{number}{'|' * 5000}" for number in range(150)]
+    schema = obj(**dict.fromkeys(names, STRING))
+    edited = tool("a", description=f"{shared}after")
+    after = _write(tmp_path / "after.json", edited, tool(inputSchema=schema))
     result = act(target=f'"{MCP_UNDERSTUDY}" mock "{after}"', contract=str(before))
     assert result.exit_code == 0, result.log
     assert len(result.summary.encode()) < 1024 * 1024
-    changes = json.loads(Path(result.outputs["report"]).read_text())["changes"]
-    assert f"{len(changes) - 100} more" in result.summary
+    assert "Not shown: 51 warning, 1 info. The JSON report lists all changes." in result.summary
     # The edit is at the far end of a long text and still has to be visible.
     assert "word before" in result.summary
     assert "word after" in result.summary
+
+
+def _summarise(act: Callable[..., Outcome], folder: Path, *tools: list[dict[str, Any]]) -> str:
+    """The summary, as text, for a server whose tools changed from one list to another."""
+    before, after = (_write(folder / f"{i}.json", *tools[i]) for i in range(2))
+    result = act(target=f'"{MCP_UNDERSTUDY}" mock "{after}"', contract=str(before))
+    return re.sub(r"</?code>", "", unescape(result.summary))
+
+
+def test_the_same_change_of_several_tools_is_one_row(
+    act: Callable[..., Outcome], tmp_path: Path
+) -> None:
+    def tools(names: str, schema: dict[str, Any]) -> list[dict[str, Any]]:
+        return [tool(name, inputSchema=schema) for name in names]
+
+    before = [*tools("abcdefg", obj()), *tools("xyz", obj(p=STRING))]
+    after = [*tools("abcdefg", obj("new", new=STRING)), *tools("xyz", obj("p", p=STRING))]
+    summary = _summarise(act, tmp_path, before, after)
+    rows = [line for line in summary.splitlines() if line.startswith("| BREAKING")]
+    assert len(rows) == 2
+    assert rows[0].startswith("| BREAKING | 7 tools: a, b, c, d, e, … | inputSchema.new |")
+    assert rows[1].startswith("| BREAKING | 3 tools: x, y, z | inputSchema.p |")
+    assert "**FAILED**: 10 breaking, 0 warning, 1 info" in summary
+    assert "Equal changes share a row. The JSON report lists all changes." in summary
+
+
+def test_summary_says_which_breaking_changes_it_leaves_out(
+    act: Callable[..., Outcome], tmp_path: Path
+) -> None:
+    names = [f"p{number}" for number in range(130)]
+    before = [tool(name, description="One.", inputSchema=obj()) for name in "ab"]
+    schema = obj(*names, **dict.fromkeys(names, STRING))
+    after = [tool(name, description="Two.", inputSchema=schema) for name in "ab"]
+    summary = _summarise(act, tmp_path, before, after)
+    rows = [line for line in summary.splitlines() if line.startswith("|")][2:]
+    assert len(rows) == 100
+    assert all(row.startswith("| BREAKING | 2 tools: a, b |") for row in rows)
+    assert "Not shown: 60 breaking, 2 warning, 1 info. The JSON report lists" in summary
 
 
 def _assert_no_workflow_commands(log: str) -> None:

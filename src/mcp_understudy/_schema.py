@@ -286,6 +286,15 @@ class SchemaDocument:
         node = self.resolve(schema)
         return node is not None and any(self.has_overlap(node, key) for key in ("anyOf", "oneOf"))
 
+    def allows_any_name(self, names: JsonValue) -> bool:
+        """Whether a schema in ``propertyNames`` rules nothing out. Names are always strings."""
+        node = self.resolve(names)
+        if node is None:
+            return False
+        limits = assertions(node)
+        types = limits.pop("type", "string")
+        return not limits and "string" in (types if isinstance(types, list) else [types])
+
     def _contents(self, branches: list[JsonObject], names: set[str]) -> Contents:
         """What one option accepts, in a form that is quick to compare."""
         objects = [branch for branch in branches if branch.get("type") == "object"]

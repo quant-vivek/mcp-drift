@@ -283,6 +283,27 @@ def test_dropped_union_option_is_not_hidden_by_a_similar_one() -> None:
         assert worst(report) is BREAKING
 
 
+def test_any_value_that_becomes_a_union_names_every_type() -> None:
+    union = {"anyOf": [{"const": 1}, {"const": -1}, {"const": "asc"}, obj(meta=STRING)]}
+    label = '1, -1 | "asc" | object (meta)'
+    change = only(diff_input({}, union))
+    assert (change.severity, change.before, change.after) == (BREAKING, "any value", label)
+    assert change.message == f"type changed from any value to {label}"
+    change = only(diff_output(union, {}))
+    assert (change.severity, change.before, change.after) == (BREAKING, label, "any value")
+    assert change.message == f"type changed from {label} to any value"
+
+
+def test_message_about_a_union_with_many_types_is_short() -> None:
+    options = [obj(kind={"const": number}) for number in range(7)]
+    change = only(diff_input({}, {"anyOf": options}))
+    assert change.message == (
+        "type changed from any value to object (kind=0) | object (kind=1) | object (kind=2) | "
+        "object (kind=3) | object (kind=4) | … (7 in total)"
+    )
+    assert "object (kind=6)" in str(change.after)
+
+
 # -- references --------------------------------------------------------------------------
 
 
@@ -493,10 +514,77 @@ def test_closing_an_input_that_explicitly_took_anything() -> None:
     assert worst(diff_tools(tool(), tool(inputSchema=CLOSED))) is WARNING
 
 
+SAFE = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
+
+
 def test_integer_with_the_bounds_that_libraries_add_is_one_change() -> None:
-    bounds = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
-    assert only(diff_input(NUMBER, {**INTEGER, **bounds})).message.startswith("type changed")
+    assert only(diff_input(NUMBER, {**INTEGER, **SAFE})).message.startswith("type changed")
     assert len(diff_input(NUMBER, {**INTEGER, "minimum": 0}).changes) == 2
+
+
+@pytest.mark.parametrize("diff", [diff_input, diff_output])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (INTEGER, {**INTEGER, **SAFE}),
+        ({**INTEGER, "minimum": 1}, {**INTEGER, "minimum": 1, "maximum": 2**53 - 1}),
+        ({"type": ["integer", "null"]}, {"type": ["integer", "null"], **SAFE}),
+        (INTEGER, {**INTEGER, "minimum": -(2**63), "maximum": 2**63 - 1}),
+        ({**INTEGER, "maximum": 2**63 - 1}, {**INTEGER, **SAFE}),
+    ],
+)
+def test_bounds_of_exact_integers_are_no_bounds(diff: Any, before: object, after: object) -> None:
+    assert diff(before, after).changes == ()
+    assert diff(after, before).changes == ()
+
+
+def test_other_bounds_still_count() -> None:
+    assert only(diff_input(INTEGER, {**INTEGER, "maximum": 2**53 - 2})).severity is BREAKING
+    assert only(diff_input(INTEGER, {**INTEGER, "minimum": 2**53 - 1})).severity is BREAKING
+    assert only(diff_input(NUMBER, {**NUMBER, "maximum": 2**53 - 1})).severity is BREAKING
+    tightened = only(diff_input({**INTEGER, **SAFE}, {**INTEGER, **SAFE, "maximum": 100}))
+    assert (tightened.severity, tightened.message) == (BREAKING, "maximum added")
+
+
+def test_number_that_becomes_an_integer_keeps_the_bounds_of_exact_integers() -> None:
+    for integer in (INTEGER, {**INTEGER, **SAFE}):
+        assert only(diff_output({**NUMBER, **SAFE}, integer)).severity is WARNING
+        assert only(diff_input(integer, {**NUMBER, **SAFE})).severity is WARNING
+
+
+MAP = {"type": "object", "additionalProperties": STRING}
+
+
+@pytest.mark.parametrize("diff", [diff_input, diff_output])
+@pytest.mark.parametrize(
+    "names",
+    [STRING, {}, True, {"type": ["string", "null"]}, {"$ref": "#/properties/x/$defs/name"}],
+)
+def test_names_that_must_be_strings_are_no_limit(diff: Any, names: object) -> None:
+    free = {**MAP, "$defs": {"name": STRING}}
+    named = {**free, "propertyNames": names}
+    assert diff(free, named).changes == ()
+    assert diff(named, free).changes == ()
+
+
+@pytest.mark.parametrize(
+    "names",
+    [False, {"type": "integer"}, {"maxLength": 9}, {"type": "string", "pattern": "^a"}],
+)
+def test_names_with_a_limit_still_count(names: object) -> None:
+    limited = {**MAP, "propertyNames": names}
+    for free in (MAP, {**MAP, "propertyNames": STRING}):
+        added = only(diff_input(free, limited))
+        assert (added.severity, added.message) == (BREAKING, "propertyNames added")
+        assert only(diff_output(limited, free)).severity is BREAKING
+        assert only(diff_input(limited, free)).severity is WARNING
+
+
+def test_wording_for_names_without_a_limit_is_compared() -> None:
+    described = {**MAP, "propertyNames": {**STRING, "description": "The name of a field"}}
+    change = only(diff_input(MAP, described))
+    assert (change.severity, change.kind) == (WARNING, ChangeKind.DESCRIPTION)
+    assert (change.path, change.message) == ("inputSchema.x.propertyNames", "description added")
 
 
 @pytest.mark.parametrize(
