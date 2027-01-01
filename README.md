@@ -93,7 +93,9 @@ mcp-understudy mock mcp-understudy.json --transport http --port 8000
 - A call that was recorded gets the recorded response. The order of arguments does not matter.
 - Any other valid call gets a made-up response that fits the tool's output schema. It has
   `"mcp-understudy/synthetic": true` in its `_meta`, and the mock logs it to stderr.
-- A call with invalid arguments gets an error, as it would from a real server.
+- A call with invalid arguments gets an error, as it would from a real server. Leaving out a
+  required parameter that has a default is accepted, and logged to stderr, because many servers
+  accept it too.
 
 A made-up response can let a test pass that should not. With `--strict`, the mock makes nothing up:
 
@@ -135,7 +137,7 @@ FAILED  3 breaking, 1 warning, 0 info
 | --- | --- |
 | 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
 | 1 | The server has drifted. |
-| 2 | The comparison could not be made: the server is down, the contract is missing, or an option is wrong. |
+| 2 | The comparison could not be made: the server is down, the contract is missing, an option is wrong, or the contract needs [another SDK version](#sdk-versions). |
 
 #### Replaying sample calls
 
@@ -175,12 +177,26 @@ more than before.
 
 | Severity | Changes |
 | --- | --- |
-| **BREAKING** | **Removed:** a tool, resource, resource template, prompt, parameter, prompt argument, output field or whole output schema.<br>**Input accepts less:** a new required parameter, a parameter that became required, a removed type or allowed value, a tighter limit.<br>**Output may return more:** a new type such as `null`, a new allowed value, a field that is no longer always there.<br>**Safety:** a tool that is no longer read-only, non-destructive, idempotent or closed-world.<br>**Undecidable:** a change that cannot be shown to be safe, such as an edited `pattern`. |
-| **WARNING** | **Added:** a tool, resource, resource template, prompt, optional parameter, optional prompt argument, output field or output schema.<br>**Compatible schema changes:** input that accepts more, output that returns less, a changed parameter default.<br>**Wording:** any description of a tool, parameter, resource or prompt, and the server's instructions.<br>**Other:** a changed MIME type, a tool that now *claims* to be safer, and invisible characters added to a title or other metadata. |
+| **BREAKING** | **Removed:** a tool, resource, resource template, prompt, parameter, prompt argument, output field or whole output schema.<br>**Input accepts less:** a new required parameter, a parameter that became required, a required parameter that lost its default, a removed type or allowed value, a tighter limit.<br>**Output may return more:** a new type such as `null`, a new allowed value, a field that is no longer always there.<br>**Safety:** a tool that is no longer read-only, non-destructive, idempotent or closed-world.<br>**Undecidable:** a change that cannot be shown to be safe, such as an edited `pattern`. |
+| **WARNING** | **Added:** a tool, resource, resource template, prompt, optional parameter, optional prompt argument, output field or output schema.<br>**Compatible schema changes:** input that accepts more, output that returns less, a changed parameter default.<br>**Required, but with a default:** a parameter that is new or became required, and has a default. Many servers accept calls without it, but some do not.<br>**Wording:** any description of a tool, parameter, resource or prompt, and the server's instructions.<br>**Other:** a changed MIME type, a tool that now *claims* to be safer, and invisible characters added to a title or other metadata. |
 | **INFO** | Titles, versions, icons and other metadata, and descriptions that changed only in case, spacing or punctuation. |
 
 Safety hints that a server leaves out get the defaults of the MCP specification, which assume the
 worst. Dropping `destructiveHint: false` is therefore a breaking change.
+
+### SDK versions
+
+A server can offer other tools to clients that use another version of the MCP protocol, and the
+installed `mcp` SDK decides which versions `mcp-understudy` can use. `verify` therefore uses the kind
+of protocol that the contract was recorded over:
+
+- A contract recorded with version 1 of the SDK can be checked with version 1 or 2.
+- A contract recorded with version 2 may use the protocol of 2026-07-28, which version 1 does not
+  speak. If version 1 finds nothing that would fail the check, `verify` passes. Otherwise it cannot
+  tell whether the server has changed, and exits with 2.
+
+If your team or CI uses both, record with version 1. Record with the version your agent uses if you
+want the mock to offer exactly the tools that your agent would see.
 
 ### Changed descriptions
 
@@ -211,6 +227,8 @@ calls:
 - Choose calls that always give the same answer, or the contract changes with every recording.
 - Responses are saved as they are. Check them for private data before you commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
+- A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
+  leaves it out, says so, saves everything else and exits with 1.
 - Recording again without `--seed` drops the saved responses.
 
 ## Credentials
@@ -288,7 +306,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: quant-vivek/mcp-understudy@v0.2.0
+      - uses: quant-vivek/mcp-understudy@v0.2.1
         with:
           target: https://example.com/mcp
           strict: true
@@ -318,7 +336,7 @@ A server started by command runs with the Python, Node.js and packages that earl
 up:
 
 ```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.0
+      - uses: quant-vivek/mcp-understudy@v0.2.1
         env:
           API_KEY: ${{ secrets.API_KEY }}
         with:
@@ -379,7 +397,10 @@ from mcp_understudy.recorder import StdioTarget, record_contract
 
 async def main() -> None:
     baseline = load_contract(Path("mcp-understudy.json"))
-    current = await record_contract(StdioTarget("python", ["server.py"]))
+    current = await record_contract(
+        StdioTarget("python", ["server.py"]),
+        protocol_version=baseline.server.protocol_version,  # See "SDK versions".
+    )
     report = diff_contracts(baseline, current)
     for change in report.changes:
         print(change.severity, change.name, change.path, change.message)

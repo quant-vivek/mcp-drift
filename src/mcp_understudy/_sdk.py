@@ -28,6 +28,10 @@ IS_V2: Final = int(SDK_VERSION.partition(".")[0]) >= 2
 INVALID_PARAMS: Final = -32602
 METHOD_NOT_FOUND: Final = -32601
 INTERNAL_ERROR: Final = -32603
+UNSUPPORTED_PROTOCOL_VERSION: Final = -32022
+
+# The first version without the ``initialize`` handshake. Versions are dates, so they sort as text.
+_FIRST_WITHOUT_HANDSHAKE: Final = "2026-07-28"
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
@@ -65,6 +69,27 @@ def is_connection_closed(error: Exception) -> bool:
     The code alone does not tell, since servers may use it for errors of their own.
     """
     return error_code(error) == -32000 and str(error) == "Connection closed"
+
+
+def starts_with_handshake(protocol_version: str) -> bool:
+    """Whether a version of the protocol belongs to those that begin with ``initialize``.
+
+    Servers can offer other tools to clients on the other side of this divide.
+    """
+    return protocol_version < _FIRST_WITHOUT_HANDSHAKE
+
+
+def can_speak(protocol_version: str) -> bool:
+    """Whether the installed SDK knows this kind of protocol version."""
+    return IS_V2 or starts_with_handshake(protocol_version)
+
+
+def is_handshake_refused(error: BaseException) -> bool:
+    """Whether a server answered ``initialize`` by saying that it does not support it."""
+    return isinstance(error, ProtocolError) and error_code(error) in (
+        METHOD_NOT_FOUND,
+        UNSUPPORTED_PROTOCOL_VERSION,
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -152,14 +177,19 @@ async def http_transport(url: str, headers: Mapping[str, str]) -> AsyncIterator[
 
 @asynccontextmanager
 async def connect(
-    transport: Transport, *, timeout: float, client_version: str
+    transport: Transport, *, timeout: float, client_version: str, handshake_only: bool = False
 ) -> AsyncIterator[Connection]:
-    """Open a session over a transport and perform the protocol handshake."""
+    """Open a session over a transport and agree on a protocol version.
+
+    That is the newest one both sides know, or with ``handshake_only`` the newest of those that
+    begin with ``initialize``. Version 1 of the SDK knows no others.
+    """
     client_info = _types.Implementation(name="mcp-understudy", version=client_version)
     if IS_V2:
         client_class: Any = import_module("mcp").Client
         async with client_class(
             transport,
+            mode="legacy" if handshake_only else "auto",
             read_timeout_seconds=timeout,
             client_info=client_info,
             validate_tool_results=False,

@@ -193,6 +193,54 @@ async def test_strict_mode_logs_the_call_and_never_tries_to_make_up_output(
     assert 'tool t: no recorded response for {"city": "Oslo"}, returning an error' in caplog.text
 
 
+async def test_required_parameter_with_a_default_can_be_left_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    level = {"type": "string", "default": "info"}
+    nested = obj("level", "name", level=level, name=STRING)
+    declared = tool(inputSchema=obj("level", "filter", level=level, filter=nested))
+
+    accepted: Any = _sdk._dump(await _respond(declared, filter={"name": "a"}))
+    assert accepted["isError"] is False
+    assert "'level' is a required property" in caplog.text
+    assert "has a default" in caplog.text
+
+    rejected: Any = _sdk._dump(await _respond(declared, filter={}))
+    assert rejected["isError"] is True
+    assert "$.filter: 'name' is a required property" in rejected["content"][0]["text"]
+
+
+async def test_defaults_never_make_a_valid_call_invalid() -> None:
+    # Without its required parameter the first option would fit as well, and oneOf allows one.
+    options = [obj("a", a={"type": "string", "default": "x"}), obj("b", b=STRING)]
+    result = await _respond(tool(inputSchema={"type": "object", "oneOf": options}), b="y")
+    assert _sdk._dump(result)["isError"] is False
+
+
+async def test_resource_placeholders_have_the_declared_type() -> None:
+    declared = contract(
+        resources=[
+            {"uri": "http://example.com", "name": "a", "mimeType": "application/json"},
+            {"uri": "x://plain", "name": "b"},
+        ],
+        resourceTemplates=[
+            {"uriTemplate": "doc://{id}", "name": "c", "mimeType": "text/markdown"},
+            {"uriTemplate": "mix://{id}", "name": "d", "mimeType": "text/markdown"},
+            {"uriTemplate": "mix://{id}/raw", "name": "e", "mimeType": "text/plain"},
+        ],
+    )
+    server = MockServer(declared)
+    expected = {
+        _sdk.received_uri("http://example.com"): "application/json",
+        "x://plain": None,
+        "doc://7": "text/markdown",
+        "mix://7": None,  # Could come from either template.
+    }
+    for uri, mime_type in expected.items():
+        result: Any = _sdk._dump(await server._read_resource({"uri": uri}))
+        assert result["contents"][0].get("mimeType") == mime_type, uri
+
+
 async def test_unusable_input_schema_does_not_block_the_tool() -> None:
     result = await _respond(tool(inputSchema={"type": "nonsense"}), anything=1)
     assert _sdk._dump(result)["isError"] is False

@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from helpers import MCP_UNDERSTUDY, SERVER_SCRIPT, contract
+from helpers import MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract
 from mcp_understudy import _sdk, recorder
 from mcp_understudy.differ import diff_contracts
-from mcp_understudy.models import ToolCall, save_contract
+from mcp_understudy.models import Contract, ToolCall, save_contract
 from mcp_understudy.recorder import (
     HttpTarget,
     RecordError,
@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 LOCAL = StdioTarget(sys.executable, (str(SERVER_SCRIPT),))
+RAW = StdioTarget(sys.executable, (str(RAW_SERVER_SCRIPT),))
+
+needs_v2 = pytest.mark.skipif(not _sdk.IS_V2, reason="version 1 only knows the handshake")
 
 
 async def test_records_everything_the_server_declares() -> None:
@@ -96,6 +99,58 @@ async def test_unreachable_servers(target: recorder.Target, message: str) -> Non
 async def test_calling_an_unknown_tool_is_an_error() -> None:
     with pytest.raises(RecordError, match="no tool named nope"):
         await record_contract(LOCAL, calls=[ToolCall(tool="nope")])
+
+
+async def test_a_call_without_a_usable_answer_is_an_error_by_default() -> None:
+    with pytest.raises(RecordError, match="calling refuse failed: this client cannot do that"):
+        await record_contract(RAW, calls=[ToolCall(tool="refuse")])
+
+
+async def test_a_call_without_a_usable_answer_can_be_left_out() -> None:
+    failed: list[tuple[str, str]] = []
+    recorded = await record_contract(
+        RAW,
+        calls=[ToolCall(tool=name) for name in ("refuse", "echo", "garble")],
+        on_failed_call=lambda call, reason: failed.append((call.tool, reason)),
+    )
+    assert [sample.tool for sample in recorded.samples] == ["echo"]
+    assert [name for name, _ in failed] == ["refuse", "garble"]
+    assert failed[0][1] == "this client cannot do that"
+    assert "unexpected answer" in failed[1][1]
+
+
+async def test_a_server_that_goes_away_is_an_error_even_then() -> None:
+    crash = StdioTarget(
+        sys.executable,
+        ("-c", RAW_SERVER_SCRIPT.read_text().replace("return _call(", "sys.exit(")),
+    )
+    with pytest.raises(RecordError, match="onnection closed"):
+        await record_contract(
+            crash, calls=[ToolCall(tool="echo")], on_failed_call=lambda *_: pytest.fail("called")
+        )
+
+
+def _tool_names(recorded: Contract) -> set[str]:
+    return {tool.name for tool in recorded.tools} - {"echo", "refuse", "garble"}
+
+
+@needs_v2
+async def test_speaks_the_protocol_it_is_asked_to() -> None:
+    newest = await record_contract(RAW)
+    assert (newest.server.protocol_version, _tool_names(newest)) == ("2026-07-28", {"new_only"})
+    # Any version that starts with a handshake stands for all of them.
+    for version in ("2025-11-25", "2025-06-18"):
+        older = await record_contract(RAW, protocol_version=version)
+        assert (older.server.protocol_version, _tool_names(older)) == ("2025-06-18", {"old_only"})
+    same = await record_contract(RAW, protocol_version="2026-07-28")
+    assert same == newest
+
+
+@needs_v2
+async def test_uses_the_newest_protocol_if_the_server_gave_up_the_older_one() -> None:
+    target = StdioTarget(RAW.command, RAW.args, env={"ONLY_NEW": "1"})
+    recorded = await record_contract(target, protocol_version="2025-11-25")
+    assert (recorded.server.protocol_version, _tool_names(recorded)) == ("2026-07-28", {"new_only"})
 
 
 def test_targets_do_not_reveal_credentials() -> None:

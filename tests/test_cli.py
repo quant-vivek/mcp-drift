@@ -11,14 +11,23 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from typer.testing import CliRunner
 
-from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT, contract, tool
-from mcp_understudy import Change, ChangeKind, DriftReport, Severity, load_contract, save_contract
+from helpers import EXAMPLE, MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract, tool
+from mcp_understudy import (
+    Change,
+    ChangeKind,
+    DriftReport,
+    Severity,
+    _sdk,
+    load_contract,
+    save_contract,
+)
 from mcp_understudy.cli import _crop_to_difference, _report_json, app
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 SERVER = (sys.executable, str(SERVER_SCRIPT))
+RAW_SERVER = (sys.executable, str(RAW_SERVER_SCRIPT))
 
 
 def run(*arguments: object) -> Any:
@@ -63,6 +72,47 @@ def test_verify_over_http_and_sse(
     for url in (http_server_url, sse_server_url):
         result = run("verify", "-c", recorded, "-H", "X-Test: 1", url)
         assert result.exit_code == 0, result.output
+
+
+def _raw_contract(path: Path, protocol_version: str, *names: str) -> Path:
+    """What a client that uses this protocol version would have recorded from the raw server."""
+    server = {"name": "raw", "version": "1", "protocolVersion": protocol_version}
+    tools = [tool(name) for name in ("echo", "refuse", "garble", *names)]
+    save_contract(contract(server=server, tools=tools), path)
+    return path
+
+
+@pytest.mark.parametrize("options", [(), ("--replay",)], ids=["declared", "replay"])
+def test_verify_compares_over_the_protocol_of_the_contract(
+    tmp_path: Path, options: tuple[str, ...]
+) -> None:
+    path = _raw_contract(tmp_path / "contract.json", "2025-06-18", "old_only")
+    result = run("verify", "--strict", *options, "-c", path, *RAW_SERVER)
+    assert result.exit_code == 0, result.output
+    assert "No drift" in result.output
+
+
+def test_verify_when_the_contract_uses_a_newer_protocol(tmp_path: Path) -> None:
+    path = _raw_contract(tmp_path / "contract.json", "2026-07-28", "new_only")
+    result = run("verify", "-c", path, *RAW_SERVER)
+    if _sdk.IS_V2:
+        assert result.exit_code == 0, result.output
+        return
+    # The server shows this client other tools. That says nothing about whether it has changed.
+    assert result.exit_code == 2, result.output
+    assert result.stdout == ""
+    assert "recorded over MCP protocol 2026-07-28" in result.stderr
+    assert "BREAKING" not in result.output
+
+
+def test_verify_passes_over_an_older_protocol_if_nothing_differs(tmp_path: Path) -> None:
+    path = tmp_path / "contract.json"
+    assert run("record", "-o", path, *SERVER).exit_code == 0
+    data = json.loads(path.read_text())
+    data["server"]["protocolVersion"] = "2026-07-28"
+    path.write_text(json.dumps(data))
+    result = run("verify", "--strict", "-c", path, *SERVER)
+    assert result.exit_code == 0, result.output
 
 
 def test_warnings_fail_only_when_strict(tmp_path: Path) -> None:
@@ -302,6 +352,17 @@ def test_record_with_a_seed_file(tmp_path: Path) -> None:
     result = run("record", "-o", output, *SERVER)
     assert "Dropped 2 sample call(s) from the previous file" in result.output
     assert load_contract(output).samples == []
+
+
+def test_record_keeps_everything_but_the_call_that_got_no_answer(tmp_path: Path) -> None:
+    seed, output = tmp_path / "seed.yaml", tmp_path / "contract.json"
+    seed.write_text("calls: [{tool: refuse}, {tool: echo}]")
+    result = run("record", "-o", output, "--seed", seed, *RAW_SERVER)
+    assert result.exit_code == 1, result.output
+    assert "1 sample call)" in result.stdout
+    assert "1 sample call(s) got no usable answer and were left out" in result.stderr
+    assert "refuse: this client cannot do that" in result.stderr
+    assert [sample.tool for sample in load_contract(output).samples] == ["echo"]
 
 
 def test_record_passes_on_named_environment_variables(
