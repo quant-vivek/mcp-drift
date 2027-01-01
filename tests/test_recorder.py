@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
-from typing import TYPE_CHECKING, Any
+import threading
+import traceback
+from base64 import b64encode
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
+import raw_server
 from helpers import MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract
 from mcp_understudy import _sdk, recorder
 from mcp_understudy.differ import diff_contracts
@@ -17,9 +25,11 @@ from mcp_understudy.recorder import (
     StdioTarget,
     load_calls,
     record_contract,
+    replay_contract,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 LOCAL = StdioTarget(sys.executable, (str(SERVER_SCRIPT),))
@@ -153,12 +163,285 @@ async def test_uses_the_newest_protocol_if_the_server_gave_up_the_older_one() ->
     assert (recorded.server.protocol_version, _tool_names(recorded)) == ("2026-07-28", {"new_only"})
 
 
+async def test_records_the_metadata_of_a_result(tmp_path: Path) -> None:
+    script = RAW_SERVER_SCRIPT.read_text().replace(
+        '"_meta": server_info', '"_meta": {**server_info, "vendor/cost": {"tokens": None}}'
+    )
+    calls = [ToolCall(tool="echo")]
+    target = StdioTarget(sys.executable, ("-c", script))
+    recorded = await record_contract(target, calls=calls)
+    # The protocol adds the server's identity to every result. The contract has that already.
+    assert recorded.samples[0].response.meta == {"vendor/cost": {"tokens": None}}
+    assert (await record_contract(RAW, calls=calls)).samples[0].response.meta is None
+
+    path = tmp_path / "contract.json"
+    save_contract(recorded, path)
+    mock = StdioTarget(MCP_UNDERSTUDY, ("mock", "--strict", str(path)))
+    assert (await record_contract(mock, calls=calls)).samples == recorded.samples
+
+
+# -- credentials and HTTP errors ---------------------------------------------------------
+
+USER, PASSWORD, QUERY, TOKEN, PATH = (
+    "user-x1",
+    "password-x2",
+    "query-x3",
+    "token-x4",
+    "path-token-x5",
+)
+BASIC = b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+PRIVATE = (USER, PASSWORD, BASIC, QUERY, TOKEN, PATH, "session-x6")
+HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class _Refusing(BaseHTTPRequestHandler):
+    """Answers with the HTTP status that the path starts with.
+
+    With ``stream``, clients of the SSE transport are only refused when they send something. With
+    ``repeat``, a call gets an error that repeats the credentials, and nothing is refused.
+    """
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        if not self.path.startswith("/stream"):
+            self._answer(405 if self.path.startswith("/repeat") else None)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b"event: endpoint\ndata: /401/messages?id=session-x6\n\n")
+        # Version 1 of the SDK sets up logging to stderr when it gets one that it does not know.
+        unknown = json.dumps({"jsonrpc": "2.0", "method": "notifications/unknown"})
+        self.wfile.write(f"event: message\ndata: {unknown}\n\n".encode())
+        self.wfile.flush()
+        threading.Event().wait(5)
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self.path.startswith("/repeat"):
+            self._answer()
+            return
+        request = json.loads(body)
+        reply: dict[str, Any] = {"jsonrpc": "2.0", "id": request.get("id")}
+        try:
+            if request["method"] == "tools/call":
+                headers = self.headers["Authorization"]
+                raise raw_server.RefusalError(-32603, f"bad {TOKEN} in {headers} for {self.path}")
+            reply["result"] = raw_server._answer(request["method"], request.get("params") or {})
+            reply["result"] |= {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+        except raw_server.RefusalError as refusal:
+            reply["error"] = refusal.error
+        self._answer(200 if "id" in request else 202, json.dumps(reply).encode())
+
+    def do_DELETE(self) -> None:
+        self._answer(405)
+
+    def _answer(self, status: int | None = None, body: bytes = b"") -> None:
+        self.send_response(status or int(self.path.split("/")[1]))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_: object) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def refusing_address() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Refusing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def _private_url(address: str, kind: object) -> str:
+    return f"http://{USER}:{PASSWORD}@{address}/{kind}/{PATH}/mcp?key={QUERY}"
+
+
+def _assert_harmless(text: str) -> None:
+    assert [value for value in PRIVATE if value in text] == [], text
+
+
+@contextmanager
+def _harmless_error(message: str) -> Iterator[None]:
+    """Expect an error that shows no credentials, not even in the traceback of a Python program."""
+    with pytest.raises(RecordError, match=message) as caught:
+        yield
+    # Without the lines of source code, which are those of this file.
+    shown = traceback.TracebackException.from_exception(caught.value)
+    _assert_harmless("".join(line for line in shown.format() if "in test_" not in line))
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (401, r"HTTP status 401 \(Unauthorized\)\. Use --header to pass valid credentials"),
+        (403, r"HTTP status 403 \(Forbidden\)\. Use --header to pass valid credentials"),
+        (404, r"HTTP status 404 \(Not Found\)$"),
+        (500, r"HTTP status 500 \(Internal Server Error\)$"),
+        (599, r"HTTP status 599$"),
+    ],
+)
+async def test_http_errors_give_the_status_and_no_credentials(
+    refusing_address: str, transport: Literal["http", "sse"], status: int, message: str
+) -> None:
+    target = HttpTarget(_private_url(refusing_address, status), HEADERS, transport)
+    with _harmless_error(f"^cannot record http://{refusing_address}/…/mcp: {message}"):
+        await record_contract(target, timeout=5)
+
+
+def test_logs_of_the_sdk_show_no_credentials(refusing_address: str, tmp_path: Path) -> None:
+    command = [MCP_UNDERSTUDY, "record", "--transport", "sse", "--timeout", "2"]
+    process = subprocess.run(
+        [*command, _private_url(refusing_address, "stream")],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert process.returncode == 2
+    _assert_harmless(process.stderr)
+    assert "HTTP status 401 (Unauthorized)" in process.stderr
+    assert len(process.stderr.splitlines()) == 1
+
+
+async def test_answers_that_repeat_credentials_are_cleaned(refusing_address: str) -> None:
+    target = HttpTarget(_private_url(refusing_address, "repeat"), HEADERS)
+    call = ToolCall(tool="echo")
+    with _harmless_error(r"calling echo failed: bad \*\*\* in "):
+        await record_contract(target, calls=[call])
+
+    reasons: list[str] = []
+    recorded = await record_contract(
+        target, calls=[call], on_failed_call=lambda _call, reason: reasons.append(reason)
+    )
+    sample = {"tool": "echo", "response": {}}
+    baseline = Contract.model_validate({**recorded.model_dump(), "samples": [sample]})
+    _, (outcome,) = await replay_contract(target, baseline)
+    assert isinstance(outcome, recorder.CallFailure)
+    for reason in (*reasons, outcome.message):
+        assert reason.startswith("bad *** in ")
+        _assert_harmless(reason)
+
+
+@pytest.mark.parametrize(
+    ("url", "headers", "echoed"),
+    [
+        ("http://do-not-show@h/mcp", {}, b64encode(b"do-not-show:").decode()),
+        ("http://u:do%2Dnot-show@h/mcp", {}, "do-not-show do%2Dnot-show"),
+        ("http://h/mcp", {"Cookie": "a=1; sid=do-not-show"}, "session do-not-show expired"),
+        (
+            "http://h/mcp",
+            {"Authorization": f"Basic {b64encode(b'name:do-not-show').decode()}"},
+            "wrong password do-not-show",
+        ),
+        ("http://h/mcp?do-not-show=", {}, "do-not-show="),
+        ("http://h/mcp?do-not-show==", {}, "do-not-show=="),
+        ("http://h/mcp?k=\u00e9do-not-show", {}, "%C3%A9do-not-show"),
+        ("http://h/mcp?k=it's-do-not-show", {}, "at http://h/mcp?k=it's-do-not-show"),
+        ("http://h/mcp", {}, "at HTTP://u:do-not-show@other/mcp"),
+        ("http://h/mcp", {}, "at http://u:#do-not-show@other/mcp"),
+    ],
+)
+def test_every_form_of_a_credential_is_hidden(
+    url: str, headers: dict[str, str], echoed: str
+) -> None:
+    text = recorder._hide_credentials(f"refused: {echoed}", HttpTarget(url, headers))
+    assert text.startswith("refused: ")
+    assert "***" in text or "at " in text
+    for hidden in ("do-not-show", "do%2Dnot-show", b64encode(b"do-not-show:").decode()):
+        assert hidden not in text
+
+
+@pytest.mark.parametrize("is_call", [True, False])
+async def test_only_the_status_of_a_request_explains_an_error(is_call: bool) -> None:
+    # A client also answers requests of the server, and a refusal of that does not matter.
+    class Request:
+        method = "POST"
+
+        async def aread(self) -> bytes:
+            request = {"id": 1, "method": "ping"} if is_call else {"id": 1, "result": {}}
+            return json.dumps(request).encode()
+
+    class Response:
+        request = Request()
+        status_code = 403
+
+    errors = _sdk.HttpErrors()
+    await errors._on_request(Request())
+    await errors._on_response(Response())
+    assert errors.status(ValueError("city is required")) == (403 if is_call else None)
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize(
+    "value", [f"a\n{TOKEN}", f"{TOKEN}\r\n", f"{TOKEN} ", f"{TOKEN}\0", f"{TOKEN}é"]
+)
+async def test_header_values_that_cannot_be_sent(
+    transport: Literal["http", "sse"], value: str
+) -> None:
+    target = HttpTarget("http://127.0.0.1:9/mcp", {"X-Key": value}, transport)
+    with _harmless_error("the value of the header X-Key has a character that is not allowed"):
+        await record_contract(target)
+
+
+async def test_header_names_that_cannot_be_sent() -> None:
+    # What is left of "Authorization: Bearer a:b" without the first colon.
+    target = HttpTarget("http://127.0.0.1:9/mcp", {f"Authorization Bearer {TOKEN}": "b"})
+    with _harmless_error("the name of a header has a character that is not allowed"):
+        await record_contract(target)
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[x/mcp",
+        "http://host.test:port/mcp",
+        # The slash in the password ends the address early, so that part of it looks like a port.
+        f"http://{USER}:{PASSWORD}/x@host.test/mcp",
+    ],
+)
+async def test_invalid_urls(transport: Literal["http", "sse"], url: str) -> None:
+    with _harmless_error("^cannot record the given URL: the URL is not valid$"):
+        await record_contract(HttpTarget(url, transport=transport))
+
+
 def test_targets_do_not_reveal_credentials() -> None:
     private = "do-not-show"
     remote = HttpTarget(f"https://user:{private}@host/mcp?q={private}", {"X-Auth": private})
     local = StdioTarget("npx", ("--auth", private), {"AUTH": private})
     assert str(remote) == "https://host/mcp"
     assert private not in f"{remote!r} {local}"
+
+
+def test_targets_do_not_reveal_a_password_with_a_slash() -> None:
+    assert str(HttpTarget("https://user:/do-not-show@host/mcp")) == "the given URL"
+    for end in ("#x", "/b?c", "?x"):
+        assert str(HttpTarget(f"https://do-not-show{end}@host/mcp")) == "the given URL"
+    assert str(HttpTarget("https://host/@scope/mcp")) == "https://host/…/mcp"
+
+
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        ("", ""),
+        ("/", "/"),
+        ("/sse", "/sse"),
+        ("/mcp/", "/mcp/"),
+        ("/api/do-not-show/mcp", "/…/mcp"),
+        ("/do-not-show", "/…"),
+        ("/mcp/do-not-show/", "/mcp/…/"),
+        ("/mcp-do-not-show", "/…"),
+    ],
+)
+def test_targets_do_not_reveal_a_path_that_may_hold_a_token(path: str, shown: str) -> None:
+    assert str(HttpTarget(f"https://[::1]:8000{path}")) == f"https://[::1]:8000{shown}"
 
 
 class _Pages:
@@ -221,6 +504,7 @@ def test_seed_files(tmp_path: Path) -> None:
         ("calls: []", "calls: List should have at least 1 item"),
         ("calls: [{tol: a}]", "calls.0.tol: Extra inputs are not permitted"),
         ("calls: [{tool: a}, {tool: a}]", "duplicate call"),
+        ("[" * 5000, "nested too deeply"),
     ],
 )
 def test_invalid_seed_files(tmp_path: Path, text: str, message: str) -> None:

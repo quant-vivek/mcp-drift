@@ -39,6 +39,10 @@ DEFAULT_CONTRACT_PATH: Final = Path("mcp-understudy.json")
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 
+# Pydantic gives up on values that are nested a few hundred levels deep.
+_MAX_DEPTH: Final = 100
+_TOO_DEEP: Final = "not a contract: it is nested too deeply"
+
 
 class ContractError(ValueError):
     """A contract file is missing, malformed or in an unsupported format."""
@@ -201,6 +205,8 @@ class ToolResponse(_FileSection):
     structured_content: JsonValue = None
     """``None`` means absent: the MCP SDK does not distinguish the two either."""
     is_error: bool = False
+    meta: JsonObject | None = Field(default=None, alias="_meta")
+    """Metadata of the server's own. Absent from files written before version 0.2.2."""
 
 
 class SampleCall(ToolCall):
@@ -265,6 +271,8 @@ class Contract(_FileSection):
             data = json.loads(text, parse_constant=_reject_constant)
         except ValueError as error:
             raise ContractError(f"not valid JSON: {error}") from error
+        except RecursionError as error:
+            raise ContractError(_TOO_DEEP) from error
         if not isinstance(data, dict):
             raise ContractError("not a contract: expected a JSON object")
 
@@ -281,6 +289,8 @@ class Contract(_FileSection):
         try:
             return cls.model_validate(data)
         except ValidationError as error:
+            if _is_too_deep(error):
+                raise ContractError(_TOO_DEEP) from error
             raise ContractError(f"invalid contract:\n{describe_validation_error(error)}") from error
 
     def to_json(self) -> str:
@@ -289,9 +299,18 @@ class Contract(_FileSection):
         Invisible characters (zero-width, bidirectional controls, Unicode tags) are written
         as ``\\u`` escapes. They are a common way to hide instructions in a tool description,
         and this makes them show up in code review. Visible non-English text stays readable.
+
+        Raises:
+            ContractError: The server sent a NaN or an infinity, which JSON does not have.
         """
         data = self.model_dump(mode="json", by_alias=True, exclude_none=True)
-        text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+        try:
+            text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+        except ValueError as error:
+            raise ContractError(
+                f"{_find_unusual_number(data)} has a NaN or an infinity, which JSON does not have, "
+                "so the contract cannot be saved"
+            ) from error
         return escape_invisible(text) + "\n"
 
 
@@ -308,7 +327,11 @@ def load_contract(path: Path) -> Contract:
 
 
 def save_contract(contract: Contract, path: Path) -> None:
-    """Write a contract file, creating parent directories as needed."""
+    """Write a contract file, creating parent directories as needed.
+
+    Raises:
+        ContractError: The server sent a NaN or an infinity, which JSON does not have.
+    """
     text = contract.to_json()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
@@ -340,12 +363,36 @@ def _normalise_numbers(value: JsonValue) -> JsonValue:
     return value
 
 
+def _find_unusual_number(data: dict[str, list[JsonObject]]) -> str:
+    """Name the part of a contract that has a number which JSON does not have."""
+    for section, noun, key in (
+        ("tools", "tool", "name"),
+        ("resources", "resource", "uri"),
+        ("resourceTemplates", "resource template", "uriTemplate"),
+        ("prompts", "prompt", "name"),
+        ("samples", "sample call to", "tool"),
+    ):
+        for item in data[section]:
+            try:
+                json.dumps(item, allow_nan=False)
+            except ValueError:
+                return f"{noun} {item[key]}"
+    return "the server"
+
+
 def _reject_constant(name: str) -> NoReturn:
     raise ValueError(f"{name} is not a JSON value")
 
 
+def _is_too_deep(error: ValidationError) -> bool:
+    problems = error.errors(include_url=False, include_input=False)
+    return any(len(problem["loc"]) > _MAX_DEPTH for problem in problems)
+
+
 def describe_validation_error(error: ValidationError) -> str:
     """List each problem with its location, one per line."""
+    if _is_too_deep(error):
+        return "  it is nested too deeply"  # The full location would fill the screen.
     return "\n".join(
         f"  {'.'.join(str(part) for part in problem['loc']) or '(contract)'}: {problem['msg']}"
         for problem in error.errors(include_url=False, include_input=False)

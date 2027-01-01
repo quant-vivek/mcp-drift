@@ -28,6 +28,16 @@ def test_unknown_server_fields_and_nulls_in_schemas_survive() -> None:
     assert written == declared
 
 
+def test_metadata_of_a_response_is_optional() -> None:
+    meta = {"vendor/cost": {"tokens": None}}
+    for response in ({}, {"_meta": meta}):
+        sample = {"tool": "t", "arguments": {}, "response": response}
+        original = contract(tools=[tool()], samples=[sample])
+        written = json.loads(original.to_json())["samples"][0]["response"]
+        assert written == {"content": [], "isError": False, **response}
+        assert Contract.from_json(original.to_json()) == original
+
+
 def test_declarations_are_sorted() -> None:
     names = [item.name for item in contract(tools=[tool("b"), tool("a")]).tools]
     assert names == ["a", "b"]
@@ -102,6 +112,23 @@ def test_invalid_contracts_are_rejected(content: object, message: str) -> None:
     with pytest.raises(ContractError) as caught:
         Contract.from_json(text)
     assert message in str(caught.value)
+
+
+@pytest.mark.parametrize("depth", [600, 100_000])
+def test_deeply_nested_contracts_are_rejected_in_one_line(depth: int) -> None:
+    schema = f'{{"x": {"[" * depth}{"]" * depth}}}'
+    text = json.dumps({**MINIMAL, "tools": [tool(inputSchema="?")]}).replace('"?"', schema)
+    with pytest.raises(ContractError, match=r"^not a contract: it is nested too deeply$"):
+        Contract.from_json(text)
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf")])
+def test_numbers_that_json_does_not_have_cannot_be_saved(number: float, tmp_path: Path) -> None:
+    unusual = contract(tools=[tool("fine"), tool("odd", inputSchema={"maximum": number})])
+    path = tmp_path / "new" / "contract.json"
+    with pytest.raises(ContractError, match=r"^tool odd has .*NaN"):
+        save_contract(unusual, path)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_save_and_load(tmp_path: Path) -> None:

@@ -1,29 +1,36 @@
 """The ``mcp-understudy`` command.
 
 Exit codes: 0 when all is well, 1 when ``verify`` finds drift, and 2 when the command could not
-do its job. CI can therefore tell a changed server from one that is down.
+do its job, whatever the reason. CI can therefore tell a changed server from one that is down.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
+import signal
+import sys
+import threading
+import traceback
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from enum import StrEnum
 from importlib.metadata import version
-from pathlib import Path  # noqa: TC003 - typer needs it at runtime
-from typing import TYPE_CHECKING, Annotated, Final, NoReturn
-from urllib.parse import urlsplit
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn
 
 import typer
 from rich import box
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
+from typer.core import TyperGroup
 
 from mcp_understudy import _sdk
 from mcp_understudy.differ import Severity, diff_contracts
@@ -45,10 +52,13 @@ from mcp_understudy.recorder import (
     load_calls,
     record_contract,
     replay_contract,
+    split_url,
 )
 from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
@@ -56,6 +66,7 @@ if TYPE_CHECKING:
 
 EXIT_INCOMPLETE: Final = 1
 EXIT_ERROR: Final = 2
+EXIT_INTERRUPTED: Final = 130
 
 REPORT_FORMAT_VERSION: Final = 1
 """Format of ``verify --json``. Bumped only for incompatible changes, not for new fields."""
@@ -66,7 +77,79 @@ _STYLES: Final = {
     Severity.INFO: "dim",
 }
 
+
+class _Commands(TyperGroup):
+    """Runs the commands so that no failure can be taken for drift, which exits with 1."""
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        _show_any_text()
+        return super().main(*args, **kwargs)
+
+    def invoke(self, ctx: Any) -> Any:  # noqa: ANN401
+        try:
+            return super().invoke(ctx)
+        except KeyboardInterrupt:
+            raise typer.Exit(EXIT_INTERRUPTED) from None
+        except SystemExit as error:  # Rich and uvicorn stop the program themselves.
+            raise typer.Exit(EXIT_ERROR if error.code else 0) from None
+        except Exception as error:
+            if hasattr(error, "exit_code"):  # The exceptions that Typer handles.
+                raise
+            if _is_closed_pipe(error):
+                _give_up_output()
+                raise typer.Exit(EXIT_ERROR) from None
+            # Without the text of the error, which could hold a credential.
+            _fail(
+                f"unexpected {type(error).__name__} at {_last_place(error)}. "
+                "Please report it at https://github.com/quant-vivek/mcp-understudy/issues"
+            )
+
+
+def _is_closed_pipe(error: Exception) -> bool:
+    if isinstance(error, ExceptionGroup):
+        return error.subgroup(BrokenPipeError) is not None
+    return isinstance(error, BrokenPipeError)
+
+
+def _give_up_output() -> None:
+    """Keep Python from writing the rest of the output on exit, and from reporting that it cannot.
+
+    The MCP SDK writes to a copy of stdout that is out of reach here, hence the hook.
+    """
+    with suppress(OSError):
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    report = sys.unraisablehook
+
+    def report_others(problem: sys.UnraisableHookArgs) -> None:
+        if not isinstance(problem.exc_value, BrokenPipeError):
+            report(problem)
+
+    sys.unraisablehook = report_others
+
+
+def _last_place(error: Exception) -> str:
+    """The last line of this package that was running when an error was raised."""
+    folder = Path(__file__).parent
+    places = [
+        f"{Path(frame.filename).name}:{frame.lineno}"
+        for frame in traceback.extract_tb(error.__traceback__)
+        if Path(frame.filename).parent == folder
+    ]
+    return places[-1]
+
+
+def _show_any_text() -> None:
+    """Write characters that the encoding of the output does not have as escapes.
+
+    On Windows that is most of them as soon as the output goes to a file or a pipe.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 app = typer.Typer(
+    cls=_Commands,
     add_completion=False,
     no_args_is_help=True,
     # Local variables can hold credentials passed as headers or environment variables.
@@ -155,6 +238,7 @@ def main(
 
 @app.command(context_settings=_TARGET_LAST)
 def record(
+    context: typer.Context,
     target: TargetArgument,
     output: Annotated[
         Path, typer.Option("--output", "-o", help="Contract file to write.")
@@ -177,6 +261,7 @@ def record(
     Exits with 1 if a sample call got no usable answer. The rest is saved all the same.
     """
     server = _parse_target(target, env or [], header or [], transport)
+    _warn_about_misplaced_options(context, target)
     left_out: list[str] = []
     try:
         calls = load_calls(seed) if seed else []
@@ -190,7 +275,7 @@ def record(
         )
         dropped = 0 if seed else _count_samples(output)
         save_contract(contract, output)
-    except (RecordError, OSError) as error:
+    except (ContractError, RecordError, OSError) as error:
         _fail(error)
 
     console = _console()
@@ -209,13 +294,13 @@ def record(
             f"{len(left_out)} sample call(s) got no usable answer and were left out:",
             *left_out,
         ]
-        message = "\n  ".join(escape_invisible(line) for line in lines)
-        _console(stderr=True).print(Text(message, style="bold red"), soft_wrap=True)
+        _say("\n  ".join(escape_invisible(line) for line in lines), style="bold red")
         raise typer.Exit(EXIT_INCOMPLETE)
 
 
 @app.command(context_settings=_TARGET_LAST)
 def verify(
+    context: typer.Context,
     target: TargetArgument,
     contract: Annotated[
         Path, typer.Option("--contract", "-c", help="Contract file to compare with.")
@@ -248,17 +333,18 @@ def verify(
     timeout: TimeoutOption = DEFAULT_TIMEOUT,
 ) -> None:
     """Compare a live MCP server with a contract file. Exits with 1 if it has drifted."""
+    if target[0].endswith(".json") and shutil.which(target[0]) is None and _is_file(target[0]):
+        _fail(
+            f"{target[0]!r} is a file and not a server. To compare with it, use --contract "
+            "before the server."
+        )
     server = _parse_target(target, env or [], header or [], transport)
+    _warn_about_misplaced_options(context, target)
     try:
         baseline = load_contract(contract)
         recorded_over = baseline.server.protocol_version
-        outcomes: list[ReplayOutcome] = []
-        if replay:
-            current, outcomes = asyncio.run(replay_contract(server, baseline, timeout=timeout))
-        else:
-            current = asyncio.run(
-                record_contract(server, timeout=timeout, protocol_version=recorded_over)
-            )
+        repeated = baseline if replay else baseline.model_copy(update={"samples": []})
+        current, outcomes = asyncio.run(replay_contract(server, repeated, timeout=timeout))
     except (ContractError, RecordError) as error:
         _fail(error)
 
@@ -269,13 +355,11 @@ def verify(
     exit_code = report.exit_code(strict=strict)
     if exit_code and recorded_over and not _sdk.can_speak(recorded_over):
         _fail(
-            RecordError(
-                f"cannot tell whether the server has changed. The contract was recorded over MCP "
-                f"protocol {recorded_over}, which the installed MCP SDK ({_sdk.SDK_VERSION}) does "
-                "not speak, and a server can offer other tools over another protocol. Either run "
-                "this command where mcp 2 or later is installed, for example with uvx, or record "
-                "the contract again here. Both SDK versions can check that one."
-            )
+            f"cannot tell whether the server has changed. The contract was recorded over MCP "
+            f"protocol {recorded_over}, which the installed MCP SDK ({_sdk.SDK_VERSION}) does "
+            "not speak, and a server can offer other tools over another protocol. Either run "
+            "this command where mcp 2 or later is installed, for example with uvx, or record "
+            "the contract again here. Both SDK versions can check that one."
         )
     if as_json:
         typer.echo(_report_json(report, exit_code=exit_code))
@@ -314,14 +398,50 @@ def mock(
     try:
         loaded = load_contract(contract)
         if transport is ServerTransport.STDIO:
-            asyncio.run(serve_stdio(loaded, strict=strict))
+            if sys.stdin.isatty():
+                _say(
+                    f"Serving {_summary(loaded)} over stdio, and waiting for an MCP client to "
+                    "write to stdin. Press Ctrl-C to stop."
+                )
+            with _stopping_at_once():
+                asyncio.run(serve_stdio(loaded, strict=strict))
         else:
+            asyncio.run(_check_port(host, port))
             address = f"[{host}]" if ":" in host else host
-            message = f"Serving {_summary(loaded)} at http://{address}:{port}{HTTP_PATH}"
-            _console(stderr=True).print(Text(message), soft_wrap=True)
+            _say(f"Serving {_summary(loaded)} at http://{address}:{port}{HTTP_PATH}")
             asyncio.run(serve_http(loaded, host=host, port=port, strict=strict))
     except (ContractError, MockError) as error:
         _fail(error)
+
+
+@contextmanager
+def _stopping_at_once() -> Iterator[None]:
+    """Let Ctrl-C end the process without Python's help.
+
+    The thread that reads stdin cannot be interrupted, so Python would wait for input first.
+    There is nothing to clean up.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Only the main thread may change this, and only it gets a Ctrl-C.
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+async def _check_port(host: str, port: int) -> None:
+    """Fail if the address cannot be listened on, which uvicorn reports only as an error number."""
+    try:
+        server = await asyncio.get_running_loop().create_server(
+            asyncio.Protocol, host, port, start_serving=False
+        )
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            _fail(f"port {port} is already in use. Use --port to choose another one.")
+        _fail(f"cannot listen on {host}, port {port}: {error}")
+    server.close()
 
 
 # -- targets --------------------------------------------------------------------------
@@ -330,31 +450,59 @@ def mock(
 def _parse_target(
     words: list[str], env: list[str], headers: list[str], transport: ClientTransport
 ) -> Target:
-    first = words[0]
-    if first.startswith(("http://", "https://")):
+    first = words[0].strip()
+    if scheme := re.match(r"([a-z][a-z0-9+.-]*)://", first, re.IGNORECASE):
+        if scheme[1].lower() not in ("http", "https"):
+            _fail("only http and https URLs are supported")
         if len(words) > 1:
-            raise typer.BadParameter(
-                f"unexpected {words[1]!r} after the URL. Options go before the URL."
-            )
+            # The text itself is not repeated, because it may be a credential.
+            raise typer.BadParameter("nothing can follow the URL. Options go before it.")
         if env:
             raise typer.BadParameter("--env only applies to a server started by command.")
+        parts = split_url(first)
+        if parts is None:
+            _fail("the URL is not valid")
         is_sse = transport is ClientTransport.SSE or (
-            transport is ClientTransport.AUTO and urlsplit(first).path.rstrip("/").endswith("/sse")
+            transport is ClientTransport.AUTO and parts.path.rstrip("/").endswith("/sse")
         )
         return HttpTarget(first, dict(map(_parse_header, headers)), "sse" if is_sse else "http")
 
     if headers or transport is not ClientTransport.AUTO:
         raise typer.BadParameter("--header and --transport only apply to a server given as a URL.")
+    first = words[0]
     if len(words) == 1 and shutil.which(first) is None:
         # A whole command line in one argument, as in `mcp-understudy record "python server.py"`.
-        words = shlex.split(first, posix=os.name != "nt") or words
+        try:
+            words = shlex.split(first, posix=os.name != "nt") or words
+        except ValueError:
+            _fail("a quote in the server command is not closed")
     return StdioTarget(words[0], tuple(words[1:]), dict(map(_parse_env, env)))
+
+
+def _warn_about_misplaced_options(context: typer.Context, target: list[str]) -> None:
+    """Point out arguments of the server that were probably meant for this command."""
+    options = {name for item in context.command.get_params(context) for name in item.opts}
+    names = [word.partition("=")[0] for word in target[1:]]
+    if misplaced := [name for name in dict.fromkeys(names) if name in options]:
+        _say(
+            f"warning: {', '.join(misplaced)} came after the server command, and was passed on to "
+            f"the server. If you meant {context.command.name}, put it before the server.",
+            style="yellow",
+        )
+
+
+def _is_file(name: str) -> bool:
+    try:
+        return Path(name).is_file()
+    except (OSError, ValueError):  # Python raises these for names that no file can have.
+        return False
 
 
 def _parse_env(text: str) -> tuple[str, str]:
     name, separator, value = text.partition("=")
     if not name:
-        raise typer.BadParameter(f"--env needs a name: {text!r}")
+        # The text itself is not repeated, because it may be a credential.
+        raise typer.BadParameter("--env must look like 'NAME' or 'NAME=VALUE'.")
     if separator:
         return name, value
     if name not in os.environ:
@@ -380,10 +528,15 @@ def _console(*, stderr: bool = False) -> Console:
     return console
 
 
-def _fail(error: Exception) -> NoReturn:
+def _say(message: str, *, style: str = "none") -> None:
+    """Print a message on stderr, which keeps stdout for the result."""
+    _console(stderr=True).print(Text(message, style=style), soft_wrap=True)
+
+
+def _fail(error: Exception | str) -> NoReturn:
     message = Text("error: ", style="bold red").append(escape_invisible(str(error)), style="none")
     _console(stderr=True).print(message, soft_wrap=True)
-    raise typer.Exit(EXIT_ERROR) from error
+    raise typer.Exit(EXIT_ERROR) from (error if isinstance(error, Exception) else None)
 
 
 def _count_samples(path: Path) -> int:
@@ -428,7 +581,7 @@ def _report_json(report: DriftReport, *, exit_code: int) -> str:
 
 
 def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
-    """Say how many sample calls were made, on stderr to keep stdout for the report."""
+    """Say how many sample calls were made."""
     replayed = sum(outcome is not None for outcome in outcomes)
     message = f"Replayed {replayed} of {len(outcomes)} sample calls."
     if not outcomes:
@@ -438,7 +591,7 @@ def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
     elif replayed < len(outcomes):
         message += " The server no longer has the tools of the others."
     style = "none" if outcomes and replayed == len(outcomes) else "yellow"
-    _console(stderr=True).print(Text(message, style=style), soft_wrap=True)
+    _say(message, style=style)
 
 
 def _print_report(report: DriftReport, *, failed: bool) -> None:

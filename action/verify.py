@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,10 @@ COLOUR = re.compile(r"\x1b\[[\d;]*m")
 
 
 def main() -> int:
+    # GitHub reads the log as UTF-8. Windows would use another encoding, which lacks most letters.
+    utf8 = {**os.environ, "PYTHONIOENCODING": "utf-8:backslashreplace"}
+    if isinstance(sys.stdout, TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     folder = Path(tempfile.mkdtemp(prefix="mcp-understudy-", dir=os.environ["RUNNER_TEMP"]))
     report_path, log_path = folder / "report.json", folder / "log.txt"
     try:
@@ -42,6 +47,7 @@ def main() -> int:
         with report_path.open("wb") as report_file, log_path.open("wb") as log_file:
             exit_code = subprocess.run(  # noqa: S603 - running the given server is the purpose
                 command,
+                env=utf8,
                 stdin=subprocess.DEVNULL,
                 stdout=report_file,
                 stderr=log_file,
