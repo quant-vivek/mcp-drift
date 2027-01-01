@@ -5,6 +5,44 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-01
+
+Fixes from two reviews, and documentation that works for a first-time reader. `verify` can now fail
+where it passed before, if a server really made one of the changes that were missed. Contracts
+recorded with earlier versions still work.
+
+### Security
+
+- Error messages no longer contain credentials from the URL or from `--header`, even if the server
+  repeats them. Of the path of a URL they show only `mcp` and `sse`, because some servers take a
+  token there.
+
+### Fixed
+
+- Breaking changes that `verify` missed: behind references by name or address and in draft-07
+  tuples, next to other keywords of a `$ref`, in schemas without a `type`, and where keywords act on
+  each other, such as `oneOf` with options that can overlap.
+- False alarms for equal schemas in another spelling, such as a union of constants and an `enum`.
+  The bounds that some libraries add to every integer are no longer separate changes.
+- `verify` no longer exits with 1, which means drift, when something unexpected goes wrong, such as
+  an invalid URL or a contract file that is nested too deeply. It exits with 2.
+- Ctrl-C stops `mock` over stdio at once. Before, it waited for Enter.
+- A pattern that Python cannot read no longer switches off all argument checks of its tool in the
+  mock.
+- The HTTP status is shown with both versions of the SDK, with a hint to `--header` for 401 and 403.
+- Output no longer crashes when the encoding of the console lacks a character, as on Windows.
+- `mock --transport http` says when the port is in use, and exits with 2 instead of 3.
+- With version 1 of the SDK, the mock no longer rewrites links in recorded results.
+
+### Changed
+
+- Recorded results keep their `_meta`, and the mock returns it. Version 0.2.1 and earlier cannot
+  read a contract with such a result.
+- `record` and `verify` warn when one of their own options comes after the server command.
+- In a terminal, `mock` over stdio says what it serves and that it waits for a client.
+- The README has a quickstart that needs no server and examples of tests. The details moved to
+  [docs/reference.md](docs/reference.md).
+
 ## [0.2.1] - 2027-01-01
 
 Fixes for four problems that came up when running 0.2.0 against nine public MCP servers. Contracts
@@ -77,7 +115,8 @@ The first release, published as `mcp-drift-check` with the command `mcp-drift`.
 - Support for stdio, Streamable HTTP and SSE, for versions 1 (from 1.24) and 2 of the `mcp` SDK, and
   for Python 3.11 and later.
 
-[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.1...main
+[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.2...main
+[0.2.2]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.2
 [0.2.1]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.1
 [mcp-drift-check 0.1.1]: https://github.com/quant-vivek/mcp-understudy/releases/tag/mcp-drift-check-v0.1.1
 [0.2.0]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.0

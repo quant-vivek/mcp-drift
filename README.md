@@ -120,6 +120,8 @@ mcp-understudy record npx -y @modelcontextprotocol/server-everything
 Recorded mcp-servers/everything (13 tools, 7 resources, 2 resource templates, 4 prompts) to mcp-understudy.json
 ```
 
+Your numbers can differ, because they depend on the versions of the server and of the `mcp` SDK.
+
 ```bash
 mcp-understudy verify npx -y @modelcontextprotocol/server-everything
 ```
@@ -127,8 +129,10 @@ mcp-understudy verify npx -y @modelcontextprotocol/server-everything
 Commit the contract, and run `verify` again whenever you want to know whether the server has changed.
 
 For a server of your own, the command is for example `python server.py`. **Options go before the
-server**, because everything after the first word of its command is passed on to it. If you choose
-another file name with `--output`, give it to `verify` as `--contract`:
+server**, because everything after the first word of its command is passed on to it. `record` and
+`verify` warn if one of their own options comes after it.
+
+If you choose another file name with `--output`, give it to `verify` as `--contract`:
 
 ```bash
 mcp-understudy record --output search.drift.json https://example.com/mcp
@@ -327,7 +331,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: quant-vivek/mcp-understudy@v0.2.1
+      - uses: quant-vivek/mcp-understudy@v0.2.2
         with:
           target: https://example.com/mcp
           strict: true
