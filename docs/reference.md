@@ -333,7 +333,9 @@ app. Each accepts `strict=True`.
 - The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
   a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as
-  breaking. False alarms are possible there; the aim is not to miss a break.
+  breaking. False alarms are possible there; the aim is not to miss a break. One example is a `oneOf`
+  whose options are not clearly distinct: a change to an option is reported as breaking, even where it
+  may be harmless.
 - MCP safety hints are claims made by the server. `mcp-understudy` tells you when they change, not
   whether they are true.
 
@@ -344,32 +346,15 @@ still work: rename `mcp-drift.json` to `mcp-understudy.json`, or name the file i
 
 ## Development
 
-```bash
-uv venv
-```
-
-```bash
-uv pip install --editable . --group dev
-```
-
-```bash
-uv run --no-sync pytest
-```
-
-```bash
-uv run --no-sync ruff check .
-```
-
-```bash
-uv run --no-sync mypy
-```
-
-To test against version 1 of the SDK, add `"mcp<2"` to the install command. CI runs both.
+[CONTRIBUTING.md](https://github.com/quant-vivek/mcp-understudy/blob/main/CONTRIBUTING.md) explains how to set up an environment for each version of the
+SDK, which checks to run, and how to report a false alarm or a missed break.
 
 ### Releasing
 
-1. Set `__version__` in `src/mcp_understudy/__init__.py` and merge that to `main`.
-2. Publish a GitHub release with a new tag for that version, such as `v0.1.0`.
+1. In `CHANGELOG.md`, move the entries under "Unreleased" to a heading for the new version with its
+   date, and update the links at the end of the file.
+2. Set `__version__` in `src/mcp_understudy/__init__.py`, and merge both changes to `main`.
+3. Publish a GitHub release with a new tag for that version, such as `v0.1.0`.
 
 The [release workflow](https://github.com/quant-vivek/mcp-understudy/blob/main/.github/workflows/release.yml)
 then runs CI, checks that the tag matches the version, and uploads the package to PyPI.

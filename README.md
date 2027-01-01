@@ -154,7 +154,8 @@ mcp-understudy verify --env API_KEY npx -y some-mcp-server
 mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
-The contract contains neither these values nor the command or URL of the server.
+The contract contains neither these values nor the command or URL of the server. The
+[security policy](https://github.com/quant-vivek/mcp-understudy/blob/main/SECURITY.md) says what else to know, and how to report a vulnerability.
 
 ## Testing an agent
 
@@ -384,8 +385,17 @@ The reference has [all limits](https://github.com/quant-vivek/mcp-understudy/blo
 
 ## More
 
-- [Reference](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md): every rule and option, [use as a library](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#use-as-a-library), and
-  [development](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#development)
+- [Reference](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md): every rule and option, and [use as a library](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#use-as-a-library)
+- [Changelog](https://github.com/quant-vivek/mcp-understudy/blob/main/CHANGELOG.md)
 - Contracts from version 0.1.0, which was called `mcp-drift-check`,
   [still work](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#the-old-name)
-- License: [MIT](https://github.com/quant-vivek/mcp-understudy/blob/main/LICENSE)
+
+## Development
+
+Bug reports, false alarms and pull requests are welcome. See
+[CONTRIBUTING.md](https://github.com/quant-vivek/mcp-understudy/blob/main/CONTRIBUTING.md) for the setup and the checks, and the reference for
+[how to release](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#releasing).
+
+## License
+
+[MIT](https://github.com/quant-vivek/mcp-understudy/blob/main/LICENSE)
