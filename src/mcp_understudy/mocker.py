@@ -29,6 +29,7 @@ from mcp_understudy._schema import (
     Budget,
     SchemaDocument,
     TooComplexError,
+    has_default,
     is_number,
     mapping,
     string_list,
@@ -90,7 +91,9 @@ class MockServer:
                 f"the contract does not fit the installed MCP SDK ({_sdk.SDK_VERSION}):\n"
                 f"{describe_validation_error(error)}"
             ) from error
-        self._resource_uris = {_sdk.received_uri(item.uri) for item in contract.resources}
+        self._resource_types = {
+            _sdk.received_uri(item.uri): item.mime_type for item in contract.resources
+        }
 
     def build(self) -> Any:  # noqa: ANN401
         """Create the SDK server that serves this contract."""
@@ -135,16 +138,21 @@ class MockServer:
     async def _read_resource(self, params: JsonObject) -> Any:  # noqa: ANN401
         uri = str(params["uri"])
         # Matching the fixed start of a template is enough to tell a plausible URI from a typo.
-        matches_template = any(
-            uri.startswith(template.uri_template.partition("{")[0])
+        types = {
+            template.mime_type
             for template in self._contract.resource_templates
-        )
-        if uri not in self._resource_uris and not matches_template:
+            if uri.startswith(template.uri_template.partition("{")[0])
+        }
+        if uri in self._resource_types:
+            types = {self._resource_types[uri]}
+        if not types:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown resource: {uri}")
         if self._strict:
             raise _never_recorded(f"contents of {uri}")
         logger.warning("resource %s: contents are not recorded, returning a placeholder", uri)
         contents: JsonObject = {"uri": uri, "text": f"[mcp-understudy mock] contents of {uri}"}
+        if len(types) == 1 and (mime_type := types.pop()) is not None:
+            contents["mimeType"] = mime_type
         return _sdk.build_result(
             "resources/read", {"contents": [contents], "_meta": {SYNTHETIC_KEY: True}}
         )
@@ -204,13 +212,21 @@ class _MockTool:
     def __init__(self, tool: ToolContract, *, strict: bool) -> None:
         self._name = tool.name
         self._input_errors = _validator(tool.input_schema)
+        self._input_errors_with_defaults = _validator(tool.input_schema, apply_defaults=True)
         self._fallback_kind = "an error" if strict else "a synthetic one"
         self._fallback = self._refusal() if strict else self._synthesize(tool.output_schema)
 
     def respond(self, arguments: JsonObject) -> JsonObject:
         """Answer a call that has no golden response."""
         if problem := next(self._input_errors(arguments), None):
-            return _error_result(f"Input validation error: {problem}")
+            if serious := next(self._input_errors_with_defaults(arguments), None):
+                return _error_result(f"Input validation error: {serious}")
+            logger.warning(
+                "tool %s: accepting a call although %s, because it has a default. "
+                "Some servers reject such calls",
+                self._name,
+                problem,
+            )
         logger.warning(
             "tool %s: no recorded response for %s, returning %s",
             self._name,
@@ -262,8 +278,12 @@ def _dump(model: BaseModel) -> JsonObject:
     return model.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def _validator(schema: JsonObject) -> Callable[[JsonValue], Iterator[str]]:
+def _validator(
+    schema: JsonObject, *, apply_defaults: bool = False
+) -> Callable[[JsonValue], Iterator[str]]:
     """A function that yields what is wrong with a value.
+
+    With ``apply_defaults``, a required property may be missing if it has a default.
 
     It yields nothing if the schema itself cannot be used: a real server with a faulty schema
     still answers calls. Remote references are never fetched, since the mock is for offline use.
@@ -274,6 +294,9 @@ def _validator(schema: JsonObject) -> Callable[[JsonValue], Iterator[str]]:
     except jsonschema_exceptions.SchemaError as error:
         logger.warning("not validating against an invalid schema: %s", error.message)
         return lambda _value: iter(())
+    if apply_defaults and (check := validator_class.VALIDATORS.get("required")) is not None:
+        checks = {"required": _without_defaults(check)}
+        validator_class = validators.extend(validator_class, checks)  # type: ignore[no-untyped-call]
     validator = validator_class(schema, registry=Registry())
 
     def problems(value: JsonValue) -> Iterator[str]:
@@ -284,6 +307,16 @@ def _validator(schema: JsonObject) -> Callable[[JsonValue], Iterator[str]]:
             logger.warning("not validating against an unusable schema: %s", error)
 
     return problems
+
+
+def _without_defaults(check: Callable[..., Any]) -> Callable[..., Any]:
+    """The check of the ``required`` keyword, for only those properties that have no default."""
+
+    def required(validator: Any, names: Any, instance: Any, schema: Any) -> Any:  # noqa: ANN401
+        needed = [name for name in names if not has_default(schema, name)]
+        return check(validator, needed, instance, schema)
+
+    return required
 
 
 # --------------------------------------------------------------------------------------

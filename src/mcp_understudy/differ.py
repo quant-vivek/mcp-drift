@@ -33,6 +33,7 @@ from mcp_understudy._schema import (
     TooComplexError,
     assertions,
     canonical,
+    has_default,
     is_number,
     mapping,
     string_list,
@@ -526,6 +527,9 @@ class _SchemaDiffer:
         for name in _ordered_union(old_properties, new_properties, old_required, new_required):
             at = _join(path, name)
             was_required, is_required = name in old_required, name in new_required
+            # Some libraries list a parameter as required although it has a default, and accept
+            # calls without it. Others reject those, so it is worth a warning but not an alarm.
+            is_excused = is_input and is_required and has_default(new, name)
             existed = name in old_properties or was_required
             exists = name in new_properties or is_required
             before, after = old_properties.get(name), new_properties.get(name)
@@ -542,6 +546,8 @@ class _SchemaDiffer:
                 # An extra output field is an addition to what the consumer already reads.
                 widens = is_input and not is_required
                 effect = _Effect.WIDENED if widens else _Effect.NARROWED
+                if is_excused:
+                    effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
                 yield _Finding(effect, at, message, after=after, kind=ChangeKind.ADDED)
                 # In a typed map every key was already described, by the map's value type.
                 if isinstance(values := old.get("additionalProperties"), dict) and values:
@@ -550,7 +556,12 @@ class _SchemaDiffer:
             if was_required != is_required:
                 effect = _Effect.NARROWED if is_required else _Effect.WIDENED
                 message = f"{noun} is {'now' if is_required else 'no longer'} required"
+                if is_excused:
+                    effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
                 yield _Finding(effect, at, message, was_required, is_required)
+            elif is_input and is_required and has_default(old, name) and not is_excused:
+                message = f"required {noun} no longer has a default"
+                yield _Finding(_Effect.NARROWED, at, message, True, True)
             # A name can be required without being described; it then allows any value.
             yield from self._diff_node(
                 old_properties.get(name, True), new_properties.get(name, True), at

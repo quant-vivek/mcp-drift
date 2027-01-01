@@ -25,6 +25,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from mcp_understudy import _sdk
 from mcp_understudy.differ import Severity, diff_contracts
 from mcp_understudy.mocker import HTTP_PATH, MockError, serve_http, serve_stdio
 from mcp_understudy.models import (
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from mcp_understudy.differ import Change, DriftReport
     from mcp_understudy.recorder import ReplayOutcome
 
+EXIT_INCOMPLETE: Final = 1
 EXIT_ERROR: Final = 2
 
 REPORT_FORMAT_VERSION: Final = 1
@@ -170,11 +172,22 @@ def record(
     transport: TransportOption = ClientTransport.AUTO,
     timeout: TimeoutOption = DEFAULT_TIMEOUT,
 ) -> None:
-    """Snapshot a live MCP server into a contract file."""
+    """Snapshot a live MCP server into a contract file.
+
+    Exits with 1 if a sample call got no usable answer. The rest is saved all the same.
+    """
     server = _parse_target(target, env or [], header or [], transport)
+    left_out: list[str] = []
     try:
         calls = load_calls(seed) if seed else []
-        contract = asyncio.run(record_contract(server, calls=calls, timeout=timeout))
+        contract = asyncio.run(
+            record_contract(
+                server,
+                calls=calls,
+                timeout=timeout,
+                on_failed_call=lambda call, reason: left_out.append(f"{call.tool}: {reason}"),
+            )
+        )
         dropped = 0 if seed else _count_samples(output)
         save_contract(contract, output)
     except (RecordError, OSError) as error:
@@ -191,6 +204,14 @@ def record(
             f"Dropped {dropped} sample call(s) from the previous file. Use --seed to keep them."
         )
         console.print(Text(message, style="yellow"), soft_wrap=True)
+    if left_out:
+        lines = [
+            f"{len(left_out)} sample call(s) got no usable answer and were left out:",
+            *left_out,
+        ]
+        message = "\n  ".join(escape_invisible(line) for line in lines)
+        _console(stderr=True).print(Text(message, style="bold red"), soft_wrap=True)
+        raise typer.Exit(EXIT_INCOMPLETE)
 
 
 @app.command(context_settings=_TARGET_LAST)
@@ -230,11 +251,14 @@ def verify(
     server = _parse_target(target, env or [], header or [], transport)
     try:
         baseline = load_contract(contract)
+        recorded_over = baseline.server.protocol_version
         outcomes: list[ReplayOutcome] = []
         if replay:
             current, outcomes = asyncio.run(replay_contract(server, baseline, timeout=timeout))
         else:
-            current = asyncio.run(record_contract(server, timeout=timeout))
+            current = asyncio.run(
+                record_contract(server, timeout=timeout, protocol_version=recorded_over)
+            )
     except (ContractError, RecordError) as error:
         _fail(error)
 
@@ -243,6 +267,16 @@ def verify(
         _print_replayed(outcomes)
         report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
+    if exit_code and recorded_over and not _sdk.can_speak(recorded_over):
+        _fail(
+            RecordError(
+                f"cannot tell whether the server has changed. The contract was recorded over MCP "
+                f"protocol {recorded_over}, which the installed MCP SDK ({_sdk.SDK_VERSION}) does "
+                "not speak, and a server can offer other tools over another protocol. Either run "
+                "this command where mcp 2 or later is installed, for example with uvx, or record "
+                "the contract again here. Both SDK versions can check that one."
+            )
+        )
     if as_json:
         typer.echo(_report_json(report, exit_code=exit_code))
     else:
