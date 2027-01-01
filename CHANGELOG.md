@@ -5,6 +5,11 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The mock logs to stderr when a call with `delaySeconds` starts to wait, and when it is answered or
+  cancelled. So a test can show that a late reply was really sent.
+
 ## [0.2.5] - 2027-01-01
 
 The mock can now keep a client waiting, as a user asked. Contracts recorded with earlier versions

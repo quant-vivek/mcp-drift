@@ -144,7 +144,7 @@ class MockServer:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown tool: {call.tool}")
         if (golden := self._samples.get(call.key)) is not None:
             if delay := self._delays[call.key]:
-                await anyio.sleep(delay)
+                await _wait(call, delay)
             return golden
         return _sdk.build_result("tools/call", tool.respond(call.arguments))
 
@@ -274,6 +274,18 @@ class _MockTool:
         if isinstance(value, dict) or _sdk.IS_V2:
             result["structuredContent"] = value
         return result
+
+
+async def _wait(call: ToolCall, delay: float) -> None:
+    """Hold back the answer to a call, and log it, so that a test can show what happened when."""
+    arguments = json.dumps(call.arguments, ensure_ascii=False)
+    logger.info("tool %s: waiting %gs before answering %s", call.tool, delay, arguments)
+    try:
+        await anyio.sleep(delay)
+    except anyio.get_cancelled_exc_class():
+        logger.info("tool %s: not answering %s, cancelled or disconnected", call.tool, arguments)
+        raise
+    logger.info("tool %s: answering %s after %gs", call.tool, arguments, delay)
 
 
 def _never_recorded(subject: str) -> Exception:
