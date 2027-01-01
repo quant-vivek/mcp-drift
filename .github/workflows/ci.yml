@@ -78,6 +78,24 @@ jobs:
         run: uv pip install --resolution lowest-direct --editable . --group dev
       - run: pytest
 
+  first-version-2:
+    name: Test with the first release of SDK version 2
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+      # The other jobs get the newest release, which has options that the first ones lack.
+      - name: Install
+        run: uv pip install --editable . --group dev "mcp==2.0.0"
+      - run: pytest
+
   langgraph:
     name: Test with LangGraph
     runs-on: ubuntu-latest

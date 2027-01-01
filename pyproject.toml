@@ -26,6 +26,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    # Comes with mcp, and is used directly to read from a server until it has stopped.
+    "anyio>=4.5",
     "jsonschema>=4.20",
     # Both SDK majors: langchain-mcp-adapters still requires mcp<2, and mcp-understudy
     # has to be installable next to the LangGraph agents it protects.

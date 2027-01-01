@@ -4,7 +4,7 @@ The details behind the [README](../README.md).
 
 - [Record](#record) and [seed files](#seed-files)
 - [Mock](#mock)
-- [Verify](#verify), its [exit codes](#exit-codes) and [`--replay`](#replaying-sample-calls)
+- [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
 - [SDK versions](#sdk-versions)
 - [Credentials and transports](#credentials-and-transports)
@@ -107,6 +107,12 @@ mcp-understudy verify --contract search.drift.json https://example.com/mcp
 | 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
 | 1 | The server has drifted. |
 | 2 | The comparison could not be made: the server is down, the contract is missing, an option is wrong, the contract needs [another SDK version](#sdk-versions), or something unexpected went wrong. |
+
+### Reading the report
+
+The most severe changes come first. Changes that only differ in the name of the tool share a row, such
+as `24 tools: create_issue, get_commit, …`. The counts in the last line are those of all changes, and
+`--json` lists each of them.
 
 ### Replaying sample calls
 
@@ -214,6 +220,12 @@ mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.co
 The contract contains neither the command or URL of the server nor these values. Error messages leave
 out the credentials in a URL or header, and most of the path of the URL.
 
+`--timeout` is the number of seconds to wait for each answer. The default is 60, and 120 for the first
+answer of a server started by command, which may have to be downloaded first.
+
+What a server writes to stderr is shown only if it fails, or if it does not answer for three seconds,
+since it may be asking you to log in. In errors, `***` replaces what may be a credential.
+
 A URL whose path ends in `/sse` is reached over the older SSE transport, and any other URL over
 Streamable HTTP. Use `--transport` to choose one yourself.
 
@@ -221,7 +233,7 @@ Streamable HTTP. Use `--transport` to choose one yourself.
 
 The [README](../README.md#github-actions) has a complete workflow, and says what to do about pull
 requests from forks. The step fails exactly when `verify` would, and the job summary shows the
-changes as a table.
+changes as a table. If that leaves out rows, it says how many changes are missing.
 
 | Input | Meaning |
 | --- | --- |
@@ -243,7 +255,7 @@ A server started by command runs with the Python, Node.js and packages that earl
 up:
 
 ```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.2
+      - uses: quant-vivek/mcp-understudy@v0.2.3
         env:
           API_KEY: ${{ secrets.API_KEY }}
         with:
@@ -332,8 +344,8 @@ app. Each accepts `strict=True`.
   (`true` is not enough). The keys appear in the report either way.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns
   marked placeholders for those, or an error with `--strict`.
-- The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
-  a sample call.
+- The mock cannot make up text that matches a `pattern`. It leaves such a field out if it is optional.
+  Otherwise it returns an error that asks you to record a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as
   breaking. False alarms are possible there; the aim is not to miss a break. One example is a `oneOf`
   whose options can overlap: it is reported as breaking if an option may have gained a value that
