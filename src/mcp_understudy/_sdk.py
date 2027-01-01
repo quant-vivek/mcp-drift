@@ -20,7 +20,7 @@ from contextlib import (
     contextmanager,
     suppress,
 )
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from importlib import import_module
 from importlib.metadata import version
@@ -319,10 +319,13 @@ async def stdio_transport(
     """Start a server as a subprocess. ``env`` is added to a minimal default environment."""
     output = output or ServerOutput()
     stdio: Any = import_module("mcp.client.stdio")
-    # Version 1 would end the connection at the first byte that is not UTF-8. Version 2 does not.
-    options = {} if IS_V2 else {"encoding_error_handler": "replace"}
+    # Before 2.4, the SDK would end the connection at the first byte that is not UTF-8.
     parameters = stdio.StdioServerParameters(
-        command=command, args=args, env=dict(env), cwd=cwd, **options
+        command=command,
+        args=args,
+        env=dict(env),
+        cwd=cwd,
+        encoding_error_handler="replace",
     )
     with (
         _without_default_logging(),
@@ -479,13 +482,17 @@ async def connect(
     client_info = _types.Implementation(name="mcp-understudy", version=client_version)
     if IS_V2:
         client_class: Any = import_module("mcp").Client
+        # Results are taken as they are, so there is no need to check them. The option is new in
+        # 2.4, and before that the SDK only did so for its own ``call_tool``.
+        names = {item.name for item in fields(client_class)}
+        unchecked = {"validate_tool_results": False} if "validate_tool_results" in names else {}
         async with client_class(
             transport,
             mode="legacy" if handshake_only else "auto",
             read_timeout_seconds=start_timeout,
             client_info=client_info,
-            validate_tool_results=False,
             cache=None,
+            **unchecked,
         ) as client:
             session = client.session
             yield Connection(
