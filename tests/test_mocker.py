@@ -14,26 +14,31 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from helpers import EXAMPLE, INTEGER, MCP_UNDERSTUDY, NULL, STRING, contract, obj, tool
-from mcp_understudy import _sdk, diff_contracts, load_contract
+from mcp_understudy import _sdk, diff_contracts, load_contract, save_contract
 from mcp_understudy.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
 from mcp_understudy.models import ToolCall
 from mcp_understudy.recorder import HttpTarget, StdioTarget, Target, record_contract
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
 STDIO_MOCK = StdioTarget(MCP_UNDERSTUDY, ("mock", str(EXAMPLE)))
 
 
 @asynccontextmanager
-async def _client(*options: str, url: str | None = None) -> AsyncIterator[_sdk.Connection]:
+async def _client(
+    *options: str, url: str | None = None, path: Path = EXAMPLE, handshake_only: bool = False
+) -> AsyncIterator[_sdk.Connection]:
     """A client connected to the example contract, mocked over stdio unless a URL is given."""
     transport = (
         _sdk.http_transport(url, {})
         if url
-        else _sdk.stdio_transport(MCP_UNDERSTUDY, ["mock", *options, str(EXAMPLE)], {}, None)
+        else _sdk.stdio_transport(MCP_UNDERSTUDY, ["mock", *options, str(path)], {}, None)
     )
-    async with _sdk.connect(transport, timeout=30, client_version="test") as connection:
+    async with _sdk.connect(
+        transport, timeout=30, client_version="test", handshake_only=handshake_only
+    ) as connection:
         yield connection
 
 
@@ -296,12 +301,48 @@ async def test_default_behind_a_reference_counts_as_well() -> None:
     assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is False
 
 
-async def test_recorded_links_keep_their_exact_address() -> None:
+async def test_recorded_links_keep_their_exact_address(tmp_path: Path) -> None:
     link = {"type": "resource_link", "name": "a", "uri": "HTTP://Example.com"}
     sample = {"tool": "t", "arguments": {}, "response": {"content": [link]}}
-    server = MockServer(contract(tools=[tool()], samples=[sample]))
-    result: Any = _sdk._dump(await server._call_tool({"name": "t", "arguments": {}}))
-    assert result["content"][0]["uri"] == "HTTP://Example.com"
+    path = tmp_path / "contract.json"
+    save_contract(contract(tools=[tool()], samples=[sample]), path)
+    async with _client(path=path) as connection:
+        assert (await _call(connection, "t"))["content"] == [link]
+
+
+@pytest.mark.parametrize("handshake_only", [True, False])
+async def test_fields_that_the_sdk_does_not_know_are_served(
+    tmp_path: Path, handshake_only: bool
+) -> None:
+    declared = tool(
+        annotations={"readOnlyHint": True, "category": "x"},
+        vendor={"a": None},
+        _meta={"b": None},
+    )
+    prompt = {"name": "p", "arguments": [{"name": "a", "default": "x"}]}
+    response: dict[str, Any] = {
+        "content": [{"type": "text", "text": "hi", "vendor": 1}],
+        "structuredContent": {"n": None},
+        "isError": False,
+        "_meta": {"c": None, "d": {"e": None}},
+    }
+    sample = {"tool": "t", "response": response}
+    path = tmp_path / "contract.json"
+    save_contract(contract(tools=[declared], prompts=[prompt], samples=[sample]), path)
+
+    async with _client(path=path, handshake_only=handshake_only) as connection:
+        tools = await connection.request("tools/list")
+        prompts = await connection.request("prompts/list")
+        result: Any = await _call(connection, "t")
+    assert tools["tools"] == [declared]
+    assert prompts["prompts"] == [prompt]
+    meta = {**result["_meta"], **response["_meta"]}
+    assert {key: result[key] for key in response} == {**response, "_meta": meta}
+    assert meta == result["_meta"]
+    if _sdk.IS_V2 and not handshake_only:
+        # What the protocol itself wants in a result is still there.
+        assert result["resultType"] == tools["resultType"] == "complete"
+        assert result["_meta"][_sdk.SERVER_INFO_KEY]["name"] == "test"
 
 
 async def test_remote_references_are_never_fetched(monkeypatch: pytest.MonkeyPatch) -> None:

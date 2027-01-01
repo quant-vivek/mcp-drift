@@ -311,6 +311,56 @@ def test_no_real_break_goes_unreported(seed: int) -> None:
     assert breaks > SCHEMAS_PER_SEED / 2  # Otherwise this test would prove very little.
 
 
+# The largest whole number that JSON passes on exactly, and its neighbours on both ends.
+EXACT = 2**53 - 1
+NUMBERS = [-EXACT, 1 - EXACT, -1, 0, 2.5, 7, EXACT - 1, EXACT]
+
+
+def _number_at_the_limits(rng: random.Random) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": rng.choice(["integer", "integer", "number", ["integer", "null"]])
+    }
+    if rng.random() < 0.1:
+        del schema["type"]
+    if rng.random() < 0.6:
+        schema["minimum"] = rng.choice([-(2**63), -EXACT, -EXACT, 1 - EXACT, 0, EXACT])
+    if rng.random() < 0.6:
+        schema["maximum"] = rng.choice([2**63, EXACT, EXACT, EXACT - 1, 5, -EXACT])
+    return schema
+
+
+def _map_with_names(rng: random.Random) -> dict[str, Any]:
+    names: list[Any] = [
+        *({"type": "string"}, {"type": ["string", "null"]}, {}, True, {"allOf": [{}, {}]}),
+        *(False, {"type": "integer"}, {"type": "string", "maxLength": 1}, {"enum": ["a"]}),
+        {"allOf": [{"type": "string"}, {"minLength": 2}]},
+    ]
+    schema: dict[str, Any] = {"type": "object", "additionalProperties": _number_at_the_limits(rng)}
+    return {**schema, "propertyNames": rng.choice(names)} if rng.random() < 0.8 else schema
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_no_break_is_hidden_by_limits_that_rule_nothing_out(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - reproducible, not secret
+    breaks = 0
+    objects = [{name: number} for name in ("a", "bb") for number in (*NUMBERS, None)]
+    for _ in range(SCHEMAS_PER_SEED):
+        kind = rng.choice([_number_at_the_limits, _map_with_names])
+        old, new = (
+            {"anyOf": [kind(rng), kind(rng)]} if rng.random() < 0.2 else kind(rng) for _ in "ab"
+        )
+        accepts_old, accepts_new = Draft202012Validator(old), Draft202012Validator(new)
+        validity = {
+            (accepts_old.is_valid(value), accepts_new.is_valid(value))
+            for value in [*NUMBERS, None, {}, *objects]
+        }
+        for lost, diff in (((True, False), diff_input), ((False, True), diff_output)):
+            if lost in validity:
+                breaks += 1
+                assert worst(diff(old, new)) is Severity.BREAKING, (diff, old, new)
+    assert breaks > SCHEMAS_PER_SEED / 2
+
+
 def test_a_schema_never_differs_from_itself() -> None:
     rng = random.Random(1)  # noqa: S311 - reproducible, not secret
     for _ in range(SCHEMAS_PER_SEED):

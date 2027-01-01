@@ -11,6 +11,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
@@ -327,7 +328,18 @@ def _dump(model: BaseModel | None) -> JsonObject:
 # --------------------------------------------------------------------------------------
 
 Handler: TypeAlias = Callable[["JsonObject"], Awaitable[Any]]
-"""Takes a request's params and returns an SDK result built by ``build_result``."""
+"""Takes a request's params and returns what ``build_result`` or ``build_unchanged`` built."""
+
+# What a handler of version 2 wants to send as it is, in the request being answered.
+_unchanged: ContextVar[list[dict[str, Any]] | None] = ContextVar("unchanged", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class _Unchanged:
+    """A result for version 2, and the data that it was built from."""
+
+    result: Any
+    data: JsonObject
 
 
 def build_result(method: str, data: JsonObject) -> Any:
@@ -336,11 +348,13 @@ def build_result(method: str, data: JsonObject) -> Any:
 
 
 def build_unchanged(method: str, data: JsonObject) -> Any:
-    """Like ``build_result``, for results whose resource URIs must reach the client unchanged."""
+    """Like ``build_result``, for results that must reach the client just as they are.
+
+    Version 1 rewrites URIs, and version 2 drops fields that it does not know.
+    """
     result = build_result(method, data)
-    # Version 1 parses URIs into objects that rewrite them. Its empty result type accepts any
-    # field, so the checked data can be sent as it is.
-    return result if IS_V2 else _types.EmptyResult.model_validate(data)
+    # The empty result type of version 1 accepts any field, so the checked data can be sent.
+    return _Unchanged(result, data) if IS_V2 else _types.EmptyResult.model_validate(data)
 
 
 def received_uri(uri: str) -> str:
@@ -363,6 +377,7 @@ def create_server(
         for method, handler in handlers.items():
             request_type = getattr(_types, _REQUESTS[method])
             server.add_request_handler(method, _params_type(request_type), _v2_handler(handler))
+        server.middleware.append(_send_unchanged)
         return server
 
     server = server_class(name, version=version, instructions=instructions)
@@ -380,9 +395,32 @@ def _v1_handler(handler: Handler) -> Callable[[Any], Awaitable[Any]]:
 
 def _v2_handler(handler: Handler) -> Callable[[Any, Any], Awaitable[Any]]:
     async def handle(_context: Any, params: Any) -> Any:
-        return await handler(_dump(params))
+        result = await handler(_dump(params))
+        if not isinstance(result, _Unchanged):
+            return result
+        # The SDK also calls handlers by itself, and needs its own type then.
+        if (unchanged := _unchanged.get()) is not None:
+            unchanged.append(result.data)
+        return result.result
 
     return handle
+
+
+async def _send_unchanged(context: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:
+    """Middleware for version 2 that puts back what the SDK dropped from a result.
+
+    What the SDK added stays, such as the identity of the server in ``_meta``.
+    """
+    unchanged: list[dict[str, Any]] = []
+    token = _unchanged.set(unchanged)
+    try:
+        result = await call_next(context)
+    finally:
+        _unchanged.reset(token)
+    for data in unchanged:
+        meta = {**(result.get("_meta") or {}), **(data.get("_meta") or {})}
+        result = {**result, **data} | ({"_meta": meta} if meta else {})
+    return result
 
 
 def _params_type(request_type: Any) -> Any:

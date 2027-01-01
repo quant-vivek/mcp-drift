@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ EXIT_ERROR = 2
 
 # GitHub drops a job summary of more than 1 MiB. These limits keep it well below that.
 MAX_ROWS = 100
+MAX_NAMES = 5
 MAX_CELL = 240
 CONTEXT = 30
 
@@ -121,20 +123,46 @@ def _summary(report: dict[str, Any], counts: str) -> str:
         "| Severity | Item | Location | Change | Before | After |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    for change in changes[:MAX_ROWS]:
+    rows = _join_equal(changes)
+    for row in rows[:MAX_ROWS]:
+        change = row[0]
         before, after = _crop_to_difference(_text(change["before"]), _text(change["after"]))
         cells = [
             _escape(change["severity"].upper()),
-            _code(f"{change['subject']} {change['name']}"),
+            _code(_name_items(row)),
             _code(change["path"]),
             _code(change["message"]),
             _code(before),
             _code(after),
         ]
         lines.append(f"| {' | '.join(cells)} |")
-    if len(changes) > MAX_ROWS:
-        lines += ["", f"The JSON report has {len(changes) - MAX_ROWS} more."]
+    notes = ["Equal changes share a row."] if len(rows) < len(changes) else []
+    if hidden := Counter(change["severity"] for row in rows[MAX_ROWS:] for change in row):
+        left_out = ", ".join(f"{count} {severity}" for severity, count in hidden.items())
+        notes.append(f"Not shown: {left_out}.")
+    if notes:
+        lines += ["", " ".join([*notes, "The JSON report lists all changes."])]
     return "\n".join([*lines, ""])
+
+
+def _join_equal(changes: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group changes that only differ in the name of the tool.
+
+    Each group stands where its first change was, so the most severe ones stay first.
+    """
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for change in changes:
+        shown = ("severity", "subject", "path", "message", "before", "after")
+        rows.setdefault(json.dumps([change[key] for key in shown]), []).append(change)
+    return list(rows.values())
+
+
+def _name_items(row: list[dict[str, Any]]) -> str:
+    subject, names = row[0]["subject"], list(dict.fromkeys(change["name"] for change in row))
+    if len(names) == 1:
+        return f"{subject} {names[0]}"
+    shown = ", ".join([*names[:MAX_NAMES], *(["…"] if len(names) > MAX_NAMES else [])])
+    return f"{len(names)} {subject}s: {shown}"
 
 
 def _text(value: Any) -> str:  # noqa: ANN401 - any JSON value
