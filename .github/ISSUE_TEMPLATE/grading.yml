@@ -1,0 +1,80 @@
+name: False alarm or missed break
+description: verify gave a change the wrong severity, or did not report it.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Remove credentials and private data from everything you paste,
+        above all from recorded responses.
+
+        The README lists [what counts as drift](https://github.com/quant-vivek/mcp-understudy#what-counts-as-drift).
+        A change that cannot be shown to be safe is reported as breaking on purpose.
+  - type: textarea
+    id: before
+    attributes:
+      label: Declaration before
+      description: >
+        The smallest part that shows the problem, such as one schema. You can also attach the two
+        contract files under "Why" and write "attached" here.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: after
+    attributes:
+      label: Declaration after
+      render: json
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: What changed
+      description: The same change can be safe in the input of a tool and breaking in its output.
+      options:
+        - Input of a tool
+        - Output of a tool
+        - Result of a replayed call (--replay)
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: reported
+    attributes:
+      label: Severity reported
+      options:
+        - Breaking
+        - Warning
+        - Info
+        - Not reported
+    validations:
+      required: true
+  - type: dropdown
+    id: expected
+    attributes:
+      label: Severity expected
+      options:
+        - Breaking
+        - Warning
+        - Info
+        - Not reported
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: >
+        For a missed break, a call or a result that used to be fine and no longer is. For a false
+        alarm, why nothing can break.
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: The output of `mcp-understudy --version`.
+      render: text
+    validations:
+      required: true
