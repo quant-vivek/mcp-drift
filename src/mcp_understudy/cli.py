@@ -58,7 +58,7 @@ from mcp_understudy.recorder import (
 from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     from pydantic import JsonValue
 
@@ -627,7 +627,8 @@ def _print_report(report: DriftReport, *, failed: bool) -> None:
     for title, ratio in (("Item", 2), ("Location", 3), ("Change", 4), ("Before", 3), ("After", 3)):
         table.add_column(title, ratio=ratio, overflow="fold")
     previous: Severity | None = None
-    for change in report.changes:
+    rows = _join_equal(report.changes)
+    for change, names in rows:
         if previous not in (None, change.severity):
             table.add_section()
         previous = change.severity
@@ -635,21 +636,50 @@ def _print_report(report: DriftReport, *, failed: bool) -> None:
         # `Text`, because server-supplied strings must not be read as Rich markup.
         table.add_row(
             Text(change.severity.upper(), style=_STYLES[change.severity]),
-            Text(escape_invisible(f"{change.subject} {change.name}")),
+            Text(escape_invisible(_name_items(change.subject, names))),
             Text(escape_invisible(change.path)),
             Text(escape_invisible(change.message)),
             Text(before),
             Text(after),
         )
     console.print(table)
+    if len(rows) < len(report.changes):
+        console.print(
+            f"Equal changes share a row: {len(rows)} row{'' if len(rows) == 1 else 's'} "
+            f"for {len(report.changes)} changes. Use --json to list each one.",
+            soft_wrap=True,
+        )
 
     counts = ", ".join(f"{len(report.of(severity))} {severity}" for severity in Severity)
     verdict = Text("FAILED", style="bold red") if failed else Text("PASSED", style="bold green")
     console.print(verdict.append(f"  {counts}", style="none"))
 
 
+_MAX_NAMES: Final = 5
 _MAX_SHOWN: Final = 240
 _CONTEXT: Final = 30
+
+
+def _join_equal(changes: Iterable[Change]) -> list[tuple[Change, list[str]]]:
+    """Join changes that only differ in the name of the tool, with the names of all of them.
+
+    Each stands where the first of them was, so the most severe ones stay first.
+    """
+    rows: dict[str, tuple[Change, list[str]]] = {}
+    for change in changes:
+        where = [change.severity, change.subject, change.path]
+        key = json.dumps([*where, change.message, change.before, change.after])
+        _, names = rows.setdefault(key, (change, []))
+        if change.name not in names:
+            names.append(change.name)
+    return list(rows.values())
+
+
+def _name_items(subject: str, names: list[str]) -> str:
+    if len(names) == 1:
+        return f"{subject} {names[0]}"
+    shown = ", ".join([*names[:_MAX_NAMES], *(["…"] if len(names) > _MAX_NAMES else [])])
+    return f"{len(names)} {subject}s: {shown}"
 
 
 def _show_values(change: Change) -> tuple[str, str]:

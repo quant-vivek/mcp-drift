@@ -9,6 +9,7 @@ In strict mode nothing is made up: whatever was not recorded gets an error inste
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -461,27 +462,44 @@ class SynthesisError(ValueError):
 def synthesize(schema: JsonObject) -> JsonValue:
     """Make up a value that is valid under a schema. The same schema always gives the same value.
 
+    The first attempt says as much as it can. If rules such as "exactly one of these" or "no error
+    text on success" do not allow that, others leave out what is optional, or use ``null``.
+
     Raises:
         SynthesisError: The schema has a rule this does not know how to satisfy, such as a
             ``pattern``, or it is too complex.
     """
-    try:
-        value = _Synthesizer(schema).value(schema, depth=0)
-    except (TooComplexError, RecursionError) as error:
-        raise SynthesisError("its output schema is too complex") from error
-    if problem := next(_validator(schema)(value), None):
-        raise SynthesisError(problem)
-    return value
+    document = SchemaDocument(schema, Budget(_MAX_STEPS))  # One limit for all attempts.
+    problems: list[str] = []
+    for prefer_null, only_required in itertools.product((False, True), repeat=2):
+        synthesizer = _Synthesizer(document, only_required=only_required, prefer_null=prefer_null)
+        try:
+            value = synthesizer.value(schema, depth=0)
+        except SynthesisError as error:
+            problems.append(str(error))
+        except (TooComplexError, RecursionError):
+            problems.append("its output schema is too complex")
+        else:
+            problem = next(_validator(schema)(value), None)
+            if problem is None:
+                return value
+            problems.append(problem)
+    raise SynthesisError(problems[0])
 
 
 class _Synthesizer:
-    def __init__(self, root: JsonObject) -> None:
-        self._document = SchemaDocument(root, Budget(_MAX_STEPS))
+    def __init__(self, document: SchemaDocument, *, only_required: bool, prefer_null: bool) -> None:
+        self._document = document
+        self._only_required = only_required
+        self._prefer_null = prefer_null
 
     def value(self, schema: JsonValue, depth: int) -> JsonValue:
         node = self._document.resolve(schema)
         if node is None:
             raise SynthesisError("its output schema is malformed")
+        # Not for the whole result, which would then say nothing at all.
+        if self._prefer_null and depth and self._is_nullable(node):
+            return None
         # A value the author of the schema chose is more realistic than a made-up one.
         examples = node.get("examples")
         candidates = [*examples] if isinstance(examples, list) else []
@@ -496,6 +514,9 @@ class _Synthesizer:
             # Take the quickest way out of a recursive schema.
             branches.sort(key=lambda branch: branch.get("type") != "null")
         return self._branch_value(branches[0], depth)
+
+    def _is_nullable(self, node: JsonObject) -> bool:
+        return any(branch.get("type") == "null" for branch in self._document.branches(node))
 
     def _is_valid(self, value: JsonValue, node: JsonObject) -> bool:
         definitions = {
@@ -526,7 +547,7 @@ class _Synthesizer:
     def _object(self, branch: JsonObject, depth: int) -> JsonObject:
         properties, required = mapping(branch, "properties"), string_list(branch, "required")
         names = list(dict.fromkeys([*properties, *required]))
-        if depth > _MAX_OPTIONAL_DEPTH:
+        if self._only_required or depth > _MAX_OPTIONAL_DEPTH:
             names = [name for name in names if name in required]
         return {
             name: self.value(properties.get(name, True), depth + 1)
