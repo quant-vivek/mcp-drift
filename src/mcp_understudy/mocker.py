@@ -17,6 +17,7 @@ import re
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Final
 
+import anyio
 import uvicorn
 from jsonschema import exceptions as jsonschema_exceptions
 from jsonschema import validators
@@ -86,6 +87,7 @@ class MockServer:
                 sample.key: _sdk.build_unchanged("tools/call", _dump(sample.response))
                 for sample in contract.samples
             }
+            self._delays = {sample.key: sample.delay_seconds for sample in contract.samples}
             self._listings = {
                 method: _sdk.build_unchanged(method, {key: [_dump(item) for item in items]})
                 for method, key, items in (
@@ -141,6 +143,8 @@ class MockServer:
         if tool is None:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown tool: {call.tool}")
         if (golden := self._samples.get(call.key)) is not None:
+            if delay := self._delays[call.key]:
+                await anyio.sleep(delay)
             return golden
         return _sdk.build_result("tools/call", tool.respond(call.arguments))
 

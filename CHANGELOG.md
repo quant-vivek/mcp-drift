@@ -5,6 +5,13 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- A sample in a contract can have `delaySeconds`. The mock waits that long before it answers that
+  call, so you can test that your client gives up at its own deadline. Earlier versions refuse a
+  contract that uses it.
+- The reference explains how to write samples by hand, for example for a second page that fails.
+
 ## [0.2.4] - 2027-01-01
 
 A fix for Windows, where the full tests now run as well. Contracts recorded with earlier versions

@@ -3,7 +3,7 @@
 The details behind the [README](../README.md).
 
 - [Record](#record) and [seed files](#seed-files)
-- [Mock](#mock)
+- [Mock](#mock), and [samples written by hand](#samples-written-by-hand)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
 - [SDK versions](#sdk-versions)
@@ -55,7 +55,8 @@ calls:
   commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
-  leaves it out, says so, saves everything else and exits with 1.
+  leaves it out, says so, saves everything else and exits with 1. You can
+  [write such a sample by hand](#samples-written-by-hand).
 - Recording again without `--seed` drops the saved responses.
 
 ## Mock
@@ -86,6 +87,43 @@ mcp-understudy mock --strict mcp-understudy.json
 
 A valid call that was not recorded then gets a tool error, which names the tool and asks you to add
 the call to a [seed file](#seed-files) and record again. The mock logs it to stderr too.
+
+### Samples written by hand
+
+Some answers are hard to get from a real server when you need them, such as a failure halfway through
+a list. Add those to `samples` in the contract yourself. Here the first page works, and the second
+one fails after a minute:
+
+```json
+"samples": [
+  {
+    "tool": "list_orders",
+    "arguments": {},
+    "response": {
+      "content": [{"type": "text", "text": "{\"orders\": [\"A1\"], \"nextCursor\": \"page-2\"}"}],
+      "structuredContent": {"orders": ["A1"], "nextCursor": "page-2"}
+    }
+  },
+  {
+    "tool": "list_orders",
+    "arguments": {"cursor": "page-2"},
+    "response": {
+      "content": [{"type": "text", "text": "Request timed out"}],
+      "isError": true
+    },
+    "delaySeconds": 60
+  }
+]
+```
+
+- The arguments have to be the ones your agent sends. `{}` and `{"cursor": null}` are different calls.
+- The same call always gets the same answer.
+- `delaySeconds` is optional. The mock waits that long before it answers this call, and answers other
+  calls meanwhile. To test that your client gives up at its own deadline, make the delay longer than
+  the deadline. Leave it out to test only how your agent copes with the error.
+- `record` replaces all samples, so keep the ones you wrote in a copy of the contract.
+- `verify --replay` sends these calls to the live server too. It ignores the delay.
+- Versions up to 0.2.4 refuse a contract with `delaySeconds`.
 
 ## Verify
 

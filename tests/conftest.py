@@ -15,6 +15,7 @@ from helpers import EXAMPLE, MCP_UNDERSTUDY, SERVER_SCRIPT
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 STARTUP_SECONDS = 30
 
@@ -61,9 +62,10 @@ def sse_server_url() -> Iterator[str]:
 
 
 @contextmanager
-def _http_mock(*options: str) -> Iterator[str]:
+def http_mock(path: Path, *options: str) -> Iterator[str]:
+    """A contract, served by ``mcp-understudy mock --transport http``."""
     port = _free_port()
-    command = [MCP_UNDERSTUDY, "mock", str(EXAMPLE), "--transport", "http", "--port", str(port)]
+    command = [MCP_UNDERSTUDY, "mock", str(path), "--transport", "http", "--port", str(port)]
     with _listening([*command, *options], port):
         yield f"http://127.0.0.1:{port}/mcp"
 
@@ -71,12 +73,12 @@ def _http_mock(*options: str) -> Iterator[str]:
 @pytest.fixture(scope="session")
 def http_mock_url() -> Iterator[str]:
     """The example contract, served by ``mcp-understudy mock --transport http``."""
-    with _http_mock() as url:
+    with http_mock(EXAMPLE) as url:
         yield url
 
 
 @pytest.fixture(scope="session")
 def strict_http_mock_url() -> Iterator[str]:
     """Like ``http_mock_url``, with ``--strict``."""
-    with _http_mock("--strict") as url:
+    with http_mock(EXAMPLE, "--strict") as url:
         yield url

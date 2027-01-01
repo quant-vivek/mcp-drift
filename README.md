@@ -275,6 +275,11 @@ mcp-understudy record --seed seed.yaml python server.py
 **These calls really run**, and the responses are saved as they are, so check them for private data
 before you commit the file. See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files).
 
+To test a failure that is hard to cause, such as a second page that times out, add the response to the
+contract yourself. With `delaySeconds` the mock waits before it answers, so you can also test that
+your client gives up in time. See
+[samples written by hand](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#samples-written-by-hand).
+
 ### LangGraph
 
 `langchain-mcp-adapters` needs version 1 of the `mcp` SDK, which this installs:
