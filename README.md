@@ -26,6 +26,11 @@ description.
 
 It is a Python command and library. There is no broker or service to run.
 
+**Tested with real servers:** version 0.2.3 recorded, checked and mocked 115 popular public servers,
+among them those for Playwright, Chrome DevTools, MongoDB, Notion, GitLab, Sentry, AWS and Azure.
+Most were tested on what they declare, and only a few harmless tools were called. Seven more could
+not be tested, for example because they need a real key.
+
 ```text
                       record                                  verify
   ┌────────────┐  ──────────────►  ┌─────────────────────┐  ◄──────────  ┌─────────────┐

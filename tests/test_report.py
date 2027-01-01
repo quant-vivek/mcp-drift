@@ -36,7 +36,7 @@ def show(
             for line in lines
             if line.startswith("│")
         ]
-        return rows[1:], [line for line in lines if line[0] not in "│╭├╰"]
+        return rows[1:], [line for line in lines if line[0] not in "│╭├╰┌└"]
 
     return show
 

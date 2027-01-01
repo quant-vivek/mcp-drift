@@ -28,7 +28,7 @@ from mcp_understudy import (
     save_contract,
 )
 from mcp_understudy import cli as cli_module
-from mcp_understudy.cli import _crop_to_difference, _report_json, app
+from mcp_understudy.cli import _crop_to_difference, _report_json, app, split_command
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -547,6 +547,27 @@ def test_record_passes_on_named_environment_variables(
     assert "from-outside" in str(load_contract(output).samples[0].response.content)
 
 
+@pytest.mark.parametrize(
+    ("text", "is_windows", "words"),
+    [
+        (
+            "python server.py --name 'a b' \"c d\"",
+            False,
+            ["python", "server.py", "--name", "a b", "c d"],
+        ),
+        (r"my\ server # x", False, ["my server", "#", "x"]),
+        (
+            r'"C:\Program Files\node.exe" D:\a\s.js',
+            True,
+            [r"C:\Program Files\node.exe", r"D:\a\s.js"],
+        ),
+        (r'npx.cmd --dir="D:\my files\x" # y', True, ["npx.cmd", r"--dir=D:\my files\x", "#", "y"]),
+    ],
+)
+def test_splitting_a_command_line(text: str, is_windows: bool, words: list[str]) -> None:
+    assert split_command(text, is_windows=is_windows) == words
+
+
 def test_record_accepts_a_command_line_in_one_argument(tmp_path: Path) -> None:
     output = tmp_path / "contract.json"
     result = run("record", "-o", output, f'"{SERVER[0]}" "{SERVER[1]}"')
@@ -760,7 +781,7 @@ def test_mock_leaves_the_interrupt_handler_as_it_was() -> None:
     for code in (script, in_thread):
         process = subprocess.run(
             [sys.executable, "-c", code, str(EXAMPLE)],
-            stdin=subprocess.DEVNULL,
+            input=b"",  # Not DEVNULL, which counts as a terminal on Windows.
             capture_output=True,
             timeout=30,
             check=False,

@@ -494,10 +494,26 @@ def _parse_target(
     if len(words) == 1 and shutil.which(first) is None:
         # A whole command line in one argument, as in `mcp-understudy record "python server.py"`.
         try:
-            words = shlex.split(first, posix=os.name != "nt") or words
+            words = split_command(first, is_windows=os.name == "nt") or words
         except ValueError:
             _fail("a quote in the server command is not closed")
     return StdioTarget(words[0], tuple(words[1:]), dict(map(_parse_env, env)))
+
+
+def split_command(text: str, *, is_windows: bool) -> list[str]:
+    """Take a command line apart, and drop the quotes around its parts.
+
+    On Windows a backslash separates folders, so it does not escape anything there.
+
+    Raises:
+        ValueError: A quote is not closed.
+    """
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=False)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if is_windows:
+        lexer.escape = ""
+    return list(lexer)
 
 
 def _warn_about_misplaced_options(context: typer.Context, target: list[str]) -> None:

@@ -61,6 +61,28 @@ jobs:
         run: uv pip install --editable . --group dev "mcp${{ matrix.mcp }}"
       - run: pytest
 
+  other-systems:
+    name: Test on ${{ matrix.os }} (mcp ${{ matrix.mcp }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        mcp: [">=1.24,<2", ">=2,<3"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+      - name: Install
+        run: uv pip install --editable . --group dev "mcp${{ matrix.mcp }}"
+      - run: pytest
+
   lowest-dependencies:
     name: Test with the oldest supported dependencies
     runs-on: ubuntu-latest
@@ -188,3 +210,18 @@ jobs:
           test "$DRIFTED" = "failure true"
           grep '"exitCode": 0' "$SAME_REPORT"
           grep '"exitCode": 1' "$DRIFTED_REPORT"
+
+  # The one check that protects the main branch, so that jobs can change without changing that.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test, other-systems, lowest-dependencies, first-version-2, langgraph, build, action]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do test "$result" = success; done
