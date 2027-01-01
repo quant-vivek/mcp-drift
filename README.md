@@ -16,11 +16,13 @@ commit, and then:
 - **`verify`** compares the live server with the file, and fails your build when it has changed in a
   way that can break you.
 
-The second matters because an agent relies on more of a server than its URL: the parameters of each
-tool, the shape of the results, the safety hints, and the wording that makes the model pick one tool
-over another. A server can change any of these without telling you. Nothing crashes, but the agent
-starts sending arguments that are rejected, misreading results, or following instructions that
-somebody added to a description.
+![Terminal output of mcp-understudy verify. A table lists three breaking changes to the tool get_forecast (a lower maximum for days, a result that may now be null, and a tool that is no longer read-only), a warning with the old and new description, and two changes that are only info. The last line says FAILED, and the exit code is 1.](https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/docs/verify.png)
+
+An agent relies on more of a server than its URL: the parameters of each tool, the shape of the
+results, the safety hints, and the wording that makes the model pick one tool over another. A server
+can change any of these without telling you. Nothing crashes, but the agent starts sending arguments
+that are rejected, misreading results, or following instructions that somebody added to a
+description.
 
 It is a Python command and library. There is no broker or service to run.
 
@@ -43,174 +45,209 @@ It is a Python command and library. There is no broker or service to run.
 pip install mcp-understudy
 ```
 
-It needs Python 3.11 or later and works with versions 1 (from 1.24) and 2 of the official `mcp`
-SDK, so it can be installed next to `langchain-mcp-adapters`, which needs version 1.
+It needs Python 3.11 or later. On Debian, Ubuntu and other systems where that command fails with
+`externally-managed-environment`, use a virtual environment or [pipx](https://pipx.pypa.io):
 
-Version 0.1.0 was called `mcp-drift-check`, with the command `mcp-drift`. Contracts recorded with it
-still work: rename `mcp-drift.json` to `mcp-understudy.json`, or name the file in each command.
+```bash
+pipx install mcp-understudy
+```
+
+With [uv](https://docs.astral.sh/uv/) you can run it without installing it:
+
+```bash
+uvx mcp-understudy --help
+```
+
+**Does your server use `FastMCP` from the `mcp` SDK?** A fresh install brings version 2 of the SDK,
+where `from mcp.server.fastmcp import FastMCP` fails. Keep version 1 if the server shares the
+environment:
+
+```bash
+pip install mcp-understudy "mcp<2"
+```
+
+With `pipx`, `mcp-understudy` has an environment of its own, so your server keeps the SDK it has.
+`uvx` puts its own `python` first, so name the one of your server in full, such as
+`.venv/bin/python server.py`.
 
 ## Quickstart
 
-### Record
-
-Name the server by the command that starts it, or by its URL:
+You need no server to try it. Download two example contracts, of a weather server and of a later
+version of it:
 
 ```bash
-mcp-understudy record python server.py
+curl -O https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/examples/weather.drift.json
 ```
+
+```bash
+curl -O https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/examples/weather-changed.drift.json
+```
+
+`mock` turns a contract into a server, so compare the first one with its own mock:
+
+```bash
+mcp-understudy verify --contract weather.drift.json mcp-understudy mock weather.drift.json
+```
+
+```text
+╭──────────┬────────────────┬─────────────────┬───────────────────────┬────────┬────────────╮
+│ Severity │ Item           │ Location        │ Change                │ Before │ After      │
+├──────────┼────────────────┼─────────────────┼───────────────────────┼────────┼────────────┤
+│ INFO     │ server weather │ protocolVersion │ protocolVersion added │        │ 2026-07-28 │
+╰──────────┴────────────────┴─────────────────┴───────────────────────┴────────┴────────────╯
+PASSED  0 breaking, 0 warning, 1 info
+```
+
+It passes, because info never fails the check. This line is there only because the example does not
+say which version of the protocol it was recorded over.
+
+Now let the changed server take its place. This prints the table in the picture above and exits
+with 1:
+
+```bash
+mcp-understudy verify --contract weather.drift.json mcp-understudy mock weather-changed.drift.json
+```
+
+### A real server
+
+Name a server by the command that starts it, or by its URL. This public one needs Node.js:
+
+```bash
+mcp-understudy record npx -y @modelcontextprotocol/server-everything
+```
+
+```text
+Recorded mcp-servers/everything (13 tools, 7 resources, 2 resource templates, 4 prompts) to mcp-understudy.json
+```
+
+```bash
+mcp-understudy verify npx -y @modelcontextprotocol/server-everything
+```
+
+Commit the contract, and run `verify` again whenever you want to know whether the server has changed.
+
+For a server of your own, the command is for example `python server.py`. **Options go before the
+server**, because everything after the first word of its command is passed on to it. If you choose
+another file name with `--output`, give it to `verify` as `--contract`:
 
 ```bash
 mcp-understudy record --output search.drift.json https://example.com/mcp
 ```
 
-Without `--output`, the contract is written to `mcp-understudy.json`. Commit it.
+```bash
+mcp-understudy verify --contract search.drift.json https://example.com/mcp
+```
 
-**Options go before the server.** Everything after the first word of a server command is passed on
-to that server.
+`verify` exits with 0 if nothing breaking has changed, 1 if the server has drifted, and 2 if they
+could not be compared, for example because the server is down. `--strict` fails on warnings too.
 
-To record responses as well, list the calls to make in a [seed file](#seed-files):
+### Credentials
+
+A server that you start by command does *not* see your environment variables, apart from basics such
+as `PATH` and `HOME`. Pass on what it needs by name. For a URL, use a header:
 
 ```bash
-mcp-understudy record --seed seed.yaml python server.py
+mcp-understudy verify --env API_KEY npx -y some-mcp-server
 ```
-
-```text
-Recorded weather (1 tool, 2 sample calls) to mcp-understudy.json
-```
-
-### Mock
 
 ```bash
-mcp-understudy mock mcp-understudy.json
+mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
-This serves the contract over stdio. For HTTP, at `http://127.0.0.1:8000/mcp`:
+The contract contains neither these values nor the command or URL of the server. The
+[security policy](https://github.com/quant-vivek/mcp-understudy/blob/main/SECURITY.md) says what else to know, and how to report a vulnerability.
+
+## Testing an agent
+
+Point your agent at `mcp-understudy mock` in place of the real server. Save this as
+`test_over_stdio.py` next to `weather.drift.json`, and put your agent where `packing_advice` is:
+
+```python
+import asyncio
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+CONTRACT = Path(__file__).with_name("weather.drift.json")
+MOCK = StdioServerParameters(command="mcp-understudy", args=["mock", "--strict", str(CONTRACT)])
+
+
+async def packing_advice(weather: ClientSession, trip: dict[str, object]) -> str:
+    """Stands in for your agent."""
+    result = await weather.call_tool("get_forecast", trip)
+    answer = result.model_dump(by_alias=True)  # Gives the same names in both versions of the SDK.
+    if answer["isError"]:
+        return f"No advice. {answer['content'][0]['text']}"
+    coldest = min(day["low"] for day in answer["structuredContent"]["days"])
+    return "Take a coat." if coldest < 5 else "No coat needed."
+
+
+def advice_for(**trip: object) -> str:
+    async def run() -> str:
+        async with stdio_client(MOCK) as (read, write), ClientSession(read, write) as weather:
+            await weather.initialize()
+            return await packing_advice(weather, trip)
+
+    return asyncio.run(run())
+
+
+def test_cold_city() -> None:
+    assert advice_for(city="London", days=2) == "Take a coat."
+
+
+def test_unknown_city() -> None:
+    assert advice_for(city="Atlantis") == "No advice. Unknown city: Atlantis"
+```
 
 ```bash
-mcp-understudy mock mcp-understudy.json --transport http --port 8000
+pip install pytest mcp-understudy
 ```
-
-- A call that was recorded gets the recorded response. The order of arguments does not matter.
-- Any other valid call gets a made-up response that fits the tool's output schema. It has
-  `"mcp-understudy/synthetic": true` in its `_meta`, and the mock logs it to stderr.
-- A call with invalid arguments gets an error, as it would from a real server. Leaving out a
-  required parameter that has a default is accepted, and logged to stderr, because many servers
-  accept it too.
-
-A made-up response can let a test pass that should not. With `--strict`, the mock makes nothing up:
 
 ```bash
-mcp-understudy mock --strict mcp-understudy.json
+pytest test_over_stdio.py
 ```
 
-A valid call that was not recorded then gets a tool error, which names the tool and asks you to add
-the call to a [seed file](#seed-files) and record again. The mock logs it to stderr too.
+The test starts the mock, needs no network, and works with versions 1 and 2 of the `mcp` SDK. If
+your agent takes a URL, start the mock once for all tests with a fixture:
 
-The repository has a contract to try this with:
-[`examples/weather.drift.json`](https://github.com/quant-vivek/mcp-understudy/blob/main/examples/weather.drift.json).
-
-### Verify
-
-```bash
-mcp-understudy verify python server.py
+```python
+@pytest.fixture(scope="session")
+def weather_url() -> Iterator[str]:
+    with socket.socket() as probe:  # Ask the system for a free port.
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    command = ["mcp-understudy", "mock", "--strict", str(CONTRACT)]
+    mock = subprocess.Popen([*command, "--transport", "http", "--port", str(port)])
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                if mock.poll() is not None or time.monotonic() > deadline:
+                    pytest.fail("the mock did not start")
+                time.sleep(0.1)
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        mock.terminate()
+        mock.wait(timeout=10)
 ```
 
-If the server has changed, you see what changed and how much it matters:
+Both files are complete in
+[`examples/`](https://github.com/quant-vivek/mcp-understudy/tree/main/examples).
 
-```text
-╭──────────┬───────────────────┬──────────────────────────┬──────────────────────────┬──────────────────────────┬──────────────────────────╮
-│ Severity │ Item              │ Location                 │ Change                   │ Before                   │ After                    │
-├──────────┼───────────────────┼──────────────────────────┼──────────────────────────┼──────────────────────────┼──────────────────────────┤
-│ BREAKING │ tool get_forecast │ inputSchema.days         │ no longer accepts string │ integer | string         │ integer                  │
-│ BREAKING │ tool get_forecast │ outputSchema.high        │ may now also return null │ number                   │ number | null            │
-│ BREAKING │ tool get_forecast │ annotations.readOnlyHint │ tool is no longer        │ true                     │                          │
-│          │                   │                          │ read-only                │                          │                          │
-├──────────┼───────────────────┼──────────────────────────┼──────────────────────────┼──────────────────────────┼──────────────────────────┤
-│ WARNING  │ tool get_forecast │ description              │ description changed      │ Get the forecast for a   │ Get the forecast for a   │
-│          │                   │                          │ (drift 0.13)             │ city. Never store the    │ city. Always store the   │
-│          │                   │                          │                          │ location.                │ location.                │
-╰──────────┴───────────────────┴──────────────────────────┴──────────────────────────┴──────────────────────────┴──────────────────────────╯
-FAILED  3 breaking, 1 warning, 0 info
-```
+### What the mock answers
 
-| Exit code | Meaning |
-| --- | --- |
-| 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
-| 1 | The server has drifted. |
-| 2 | The comparison could not be made: the server is down, the contract is missing, an option is wrong, or the contract needs [another SDK version](#sdk-versions). |
+A call that was recorded gets the recorded response, including errors such as `Unknown city` above.
+What happens to any other valid call is up to you:
 
-#### Replaying sample calls
+- By default it gets a made-up response that fits the tool's output schema and is marked as made up.
+- With `--strict` it gets an error. Use this in tests, since a made-up response can let a test pass
+  that should not.
 
-By default `verify` compares only what the server declares, and calls no tools. A tool can also
-start to return something else behind the same declaration. To catch that, add `--replay`:
-
-```bash
-mcp-understudy verify --replay python server.py
-```
-
-**The calls really run.** This repeats every sample call in the contract against the live server,
-side effects included. Use it only if each call in your [seed file](#seed-files) is safe to repeat.
-Without sample calls in the contract nothing is replayed, and `verify` says so.
-
-The results are compared by shape and not by value. Another number, a new timestamp or a longer list
-is not drift.
-
-| Severity | Changes in a result |
-| --- | --- |
-| **BREAKING** | A call that worked now fails, or gets no usable answer, such as a protocol error or a timeout.<br>The structured content or a field is gone.<br>A value has another JSON type. Whole numbers and decimals are the same type. |
-| **WARNING** | A new field, or structured content where there was none.<br>A call that used to fail now works.<br>Other kinds of content blocks, such as an image in place of text.<br>A type (often `null`) or a missing field that the recorded output schema explicitly allows, since one sample proves little. |
-
-- `samples[1].structuredContent.high` is the field `high` in the result of the second sample call in
-  the contract: the numbers start at 0.
-- The items of a list are compared as a group. A field counts as gone if all items used to have it
-  and now some do not.
-- Text is compared if the recorded result has no structured content, and the text is a JSON object or
-  list both times.
-- The report shows types and field names but no values. It does show the error message of a call that
-  fails, with the longer arguments of that call cut out.
-
-## What counts as drift
-
-The effect of a schema change depends on its direction. Your agent *writes* the input, so it breaks
-when a tool accepts less than before. It *reads* the output, so it breaks when a tool may return
-more than before.
-
-| Severity | Changes |
-| --- | --- |
-| **BREAKING** | **Removed:** a tool, resource, resource template, prompt, parameter, prompt argument, output field or whole output schema.<br>**Input accepts less:** a new required parameter, a parameter that became required, a required parameter that lost its default, a removed type or allowed value, a tighter limit.<br>**Output may return more:** a new type such as `null`, a new allowed value, a field that is no longer always there.<br>**Safety:** a tool that is no longer read-only, non-destructive, idempotent or closed-world.<br>**Undecidable:** a change that cannot be shown to be safe, such as an edited `pattern`. |
-| **WARNING** | **Added:** a tool, resource, resource template, prompt, optional parameter, optional prompt argument, output field or output schema.<br>**Compatible schema changes:** input that accepts more, output that returns less, a changed parameter default.<br>**Required, but with a default:** a parameter that is new or became required, and has a default. Many servers accept calls without it, but some do not.<br>**Wording:** any description of a tool, parameter, resource or prompt, and the server's instructions.<br>**Other:** a changed MIME type, a tool that now *claims* to be safer, and invisible characters added to a title or other metadata. |
-| **INFO** | Titles, versions, icons and other metadata, and descriptions that changed only in case, spacing or punctuation. |
-
-Safety hints that a server leaves out get the defaults of the MCP specification, which assume the
-worst. Dropping `destructiveHint: false` is therefore a breaking change.
-
-### SDK versions
-
-A server can offer other tools to clients that use another version of the MCP protocol, and the
-installed `mcp` SDK decides which versions `mcp-understudy` can use. `verify` therefore uses the kind
-of protocol that the contract was recorded over:
-
-- A contract recorded with version 1 of the SDK can be checked with version 1 or 2.
-- A contract recorded with version 2 may use the protocol of 2026-07-28, which version 1 does not
-  speak. If version 1 finds nothing that would fail the check, `verify` passes. Otherwise it cannot
-  tell whether the server has changed, and exits with 2.
-
-If your team or CI uses both, record with version 1. Record with the version your agent uses if you
-want the mock to offer exactly the tools that your agent would see.
-
-### Changed descriptions
-
-Each changed description has a drift score from 0 (same words) to 1 (nothing in common), based on
-the words, the word pairs and their order. By default every change of wording is a warning, because
-a small one can matter: swapping "always" for "never" in a long description scores very low. If that
-is too noisy, `--description-threshold 0.1` reports changes that score 0.1 or less as info.
-
-Newly added invisible characters, which can hide instructions from a reviewer, are always a warning.
-They are written as `\u` escapes in contract files and in the output of `verify`.
-
-## Seed files
-
-A seed file lists the tool calls whose responses `record` should save. It can be YAML or JSON.
+To record responses of your own server, list the calls in a file such as `seed.yaml`:
 
 ```yaml
 calls:
@@ -218,42 +255,24 @@ calls:
     arguments:
       city: London
       days: 2
-  - tool: get_forecast
-    arguments: {city: Paris}
 ```
-
-- **The calls really run**, in this order, and again with each `verify --replay`. Leave out anything
-  with side effects you do not want.
-- Choose calls that always give the same answer, or the contract changes with every recording.
-- Responses are saved as they are. Check them for private data before you commit the file.
-- A call that the tool reports as failed is saved too, so you can test how your agent copes.
-- A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
-  leaves it out, says so, saves everything else and exits with 1.
-- Recording again without `--seed` drops the saved responses.
-
-## Credentials
-
-A server that you start by command does *not* see your environment variables, apart from basics such
-as `PATH` and `HOME`. Pass on what it needs by name, which keeps the value out of the command line:
 
 ```bash
-mcp-understudy verify --env API_KEY npx -y some-mcp-server
+mcp-understudy record --seed seed.yaml python server.py
 ```
 
-For a remote server, use a header:
+**These calls really run**, and the responses are saved as they are, so check them for private data
+before you commit the file. See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files).
+
+### LangGraph
+
+`langchain-mcp-adapters` needs version 1 of the `mcp` SDK, which this installs:
 
 ```bash
-mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
+pip install mcp-understudy langchain-mcp-adapters
 ```
 
-The contract contains neither the command or URL of the server nor these values.
-
-A URL whose path ends in `/sse` is reached over the older SSE transport, and any other URL over
-Streamable HTTP. Use `--transport` to choose one yourself.
-
-## Testing a LangGraph agent offline
-
-Point `langchain-mcp-adapters` at the mock in place of the real server:
+With `weather.drift.json` from the [quickstart](#quickstart) in the same folder:
 
 ```python
 import asyncio
@@ -267,36 +286,38 @@ async def main() -> None:
             "weather": {
                 "transport": "stdio",
                 "command": "mcp-understudy",
-                "args": ["mock", "mcp-understudy.json"],
+                "args": ["mock", "--strict", "weather.drift.json"],
             }
         }
     )
     tools = await client.get_tools()
-    forecast = next(tool for tool in tools if tool.name == "get_forecast")
-    print(await forecast.ainvoke({"city": "London", "days": 2}))
+    print([tool.name for tool in tools])
+    alerts = next(tool for tool in tools if tool.name == "get_alerts")
+    print(await alerts.ainvoke({"country": "GB"}))
 
 
 asyncio.run(main())
 ```
 
 ```text
-[{'type': 'text', 'text': '{\n  "city": "London",\n  "high": 8.5\n}', 'id': 'lc_f46f26b7-20dd-43b5-a588-0b3cddf6884e'}]
+['get_alerts', 'get_forecast', 'save_favourite']
+[{'type': 'text', 'text': '{"alerts": []}', 'id': 'lc_b16d885e-2673-4aaa-ac3d-3b27d7fdc46d'}]
 ```
 
 The tools work in a LangGraph graph as usual, for example in a `ToolNode`.
 
 ## GitHub Actions
 
-Run `verify` on a schedule as well as on pull requests, since the server can change when your code
-does not.
+Run `verify` on a schedule, since the server can change when your code does not:
 
 ```yaml
 name: MCP contract
 
 on:
-  pull_request:
   schedule:
     - cron: "0 6 * * *"
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -314,157 +335,66 @@ jobs:
             Authorization: Bearer ${{ secrets.MCP_TOKEN }}
 ```
 
-The step fails exactly when `verify` would, and the job summary shows the changes as a table.
+The step fails exactly when `verify` would, and the job summary shows the changes as a table. When a
+change is fine with you, record the server again and commit the new contract. The diff shows
+reviewers what they are agreeing to.
 
-| Input | Meaning |
-| --- | --- |
-| `target` | The server: a URL, or the command that starts it. Required. |
-| `contract` | The contract file. Default: `mcp-understudy.json`. |
-| `strict` | `true` to fail on warnings too. Default: `false`. |
-| `replay` | `true` to also [repeat the recorded sample calls](#replaying-sample-calls). They really run, side effects included. Default: `false`. |
-| `description-threshold` | See [Changed descriptions](#changed-descriptions). Default: `0`. |
-| `headers` | HTTP headers for a URL, one `Name: value` per line. Take credentials from secrets: GitHub shows inputs in the log and masks only secrets. |
-| `env` | Names of environment variables to pass on to a server started by command. Set their values with `env:` on the step. |
-| `version` | Install this version from PyPI instead of the one that belongs to the action. It needs 0.2.0 or later. |
+**Pull requests:** GitHub does not pass these secrets to pull requests from forks or from Dependabot,
+so the token would be empty there and the check would fail. Add `pull_request:` if the server needs
+no credentials, or if you get no such pull requests. Tests that only use the mock need no secrets,
+so they work on every pull request.
 
-| Output | Meaning |
-| --- | --- |
-| `drifted` | `true` or `false`. Empty if the comparison could not be made. |
-| `report` | Path of the [JSON report](#json-output). Empty if the comparison could not be made. |
+The reference has [all inputs and outputs](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#github-action), and
+[`verify --json`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#json-output) for other CI systems.
 
-A server started by command runs with the Python, Node.js and packages that earlier steps have set
-up:
+## What counts as drift
 
-```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.1
-        env:
-          API_KEY: ${{ secrets.API_KEY }}
-        with:
-          target: npx -y some-mcp-server
-          env: API_KEY
-```
+The effect of a schema change depends on its direction. Your agent *writes* the input, so it breaks
+when a tool accepts less than before. It *reads* the output, so it breaks when a tool may return
+more than before.
 
-Leave out `strict` to fail only on breaking changes. When a change is fine with you, record the
-server again and commit the new contract. The diff shows reviewers what they are agreeing to.
+- **Breaking:** something was removed, an input accepts less, an output may return more, a tool is no
+  longer declared safe, or a change cannot be shown to be safe.
+- **Warning:** something was added, a schema changed in a compatible way, or the wording of a
+  description or of the server's instructions changed.
+- **Info:** titles, versions and other metadata.
 
-Tests that use only `mcp-understudy mock` need no secrets, so they also work on pull requests from forks.
+The reference has the [full list](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#what-counts-as-drift), and explains
+[how changed descriptions are scored](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#changed-descriptions).
 
-### JSON output
+## SDK versions
 
-For other CI systems and scripts, `mcp-understudy verify --json` prints one JSON object in place of
-the table. The exit codes stay the same, and errors still go to stderr.
-
-```json
-{
-  "formatVersion": 1,
-  "failed": true,
-  "exitCode": 1,
-  "counts": {
-    "breaking": 1,
-    "warning": 0,
-    "info": 0
-  },
-  "changes": [
-    {
-      "severity": "breaking",
-      "kind": "schema",
-      "subject": "tool",
-      "name": "get_forecast",
-      "path": "outputSchema.high",
-      "message": "may now also return null",
-      "before": "number",
-      "after": "number | null",
-      "drift": null
-    }
-  ]
-}
-```
-
-`drift` is the score of a changed description. Later releases may add fields and kinds of change
-without raising `formatVersion`. Everything outside visible ASCII is written as `\u` escapes, so
-that text from the server cannot control a terminal or a CI log. Once parsed, it is the original
-text again, so escape it before you print it.
-
-## Use as a library
-
-```python
-import asyncio
-from pathlib import Path
-
-from mcp_understudy import diff_contracts, load_contract
-from mcp_understudy.recorder import StdioTarget, record_contract
-
-
-async def main() -> None:
-    baseline = load_contract(Path("mcp-understudy.json"))
-    current = await record_contract(
-        StdioTarget("python", ["server.py"]),
-        protocol_version=baseline.server.protocol_version,  # See "SDK versions".
-    )
-    report = diff_contracts(baseline, current)
-    for change in report.changes:
-        print(change.severity, change.name, change.path, change.message)
-    raise SystemExit(report.exit_code(strict=True))
-
-
-asyncio.run(main())
-```
-
-To repeat the sample calls as well, use `replay_contract` from `mcp_understudy.recorder` and
-`diff_replay` from `mcp_understudy.replay`.
-
-`mcp_understudy.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI app.
-Each accepts `strict=True`.
+`mcp-understudy` works with versions 1 (from 1.24) and 2 of the official `mcp` SDK. A server can
+offer other tools to clients that use another version of the MCP protocol, and version 1 does not
+speak the newest one. If your team or CI uses both, record with version 1: both can check that
+contract. See [SDK versions](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#sdk-versions) in the reference.
 
 ## Limits
 
-- Without `--replay`, `verify` compares only what the server *declares*. It does not notice a tool
-  that behaves differently behind the same declaration.
-- `--replay` sees only the calls you recorded, and only the shape of their results. It does not
-  notice wrong values, reworded text, or a changed item in a list that is empty in either result.
-- With `--replay`, a tool that returns an object keyed by changing values, such as ids, is reported
-  as breaking unless its output schema describes the values with a schema in `additionalProperties`
-  (`true` is not enough). The keys appear in the report either way.
-- Contracts do not hold the contents of resources or the messages of prompts. The mock returns
-  marked placeholders for those, or an error with `--strict`.
-- The mock cannot make up text that matches a `pattern`. It returns an error that asks you to record
-  a sample call.
-- When a schema is too unusual or complex to compare in detail, a change to it is reported as
-  breaking. False alarms are possible there; the aim is not to miss a break.
+- `verify` compares what the server *declares*. It does not notice a tool that behaves differently
+  behind the same declaration. [`--replay`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#replaying-sample-calls) repeats the recorded calls
+  and compares the shape of the results, but not their values. Those calls really run.
+- Contracts do not hold the contents of resources or the messages of prompts. The mock returns marked
+  placeholders for those, or an error with `--strict`.
+- A schema that is too unusual to compare in detail is reported as breaking when it changes. False
+  alarms are possible there; the aim is not to miss a break.
 - MCP safety hints are claims made by the server. `mcp-understudy` tells you when they change, not
   whether they are true.
 
+The reference has [all limits](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#limits).
+
+## More
+
+- [Reference](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md): every rule and option, and [use as a library](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#use-as-a-library)
+- [Changelog](https://github.com/quant-vivek/mcp-understudy/blob/main/CHANGELOG.md)
+- Contracts from version 0.1.0, which was called `mcp-drift-check`,
+  [still work](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#the-old-name)
+
 ## Development
 
-```bash
-uv venv
-```
-
-```bash
-uv pip install --editable . --group dev
-```
-
-```bash
-uv run --no-sync pytest
-```
-
-```bash
-uv run --no-sync ruff check .
-```
-
-```bash
-uv run --no-sync mypy
-```
-
-To test against version 1 of the SDK, add `"mcp<2"` to the install command. CI runs both.
-
-### Releasing
-
-1. Set `__version__` in `src/mcp_understudy/__init__.py` and merge that to `main`.
-2. Publish a GitHub release with a new tag for that version, such as `v0.1.0`.
-
-The [release workflow](https://github.com/quant-vivek/mcp-understudy/blob/main/.github/workflows/release.yml)
-then runs CI, checks that the tag matches the version, and uploads the package to PyPI.
+Bug reports, false alarms and pull requests are welcome. See
+[CONTRIBUTING.md](https://github.com/quant-vivek/mcp-understudy/blob/main/CONTRIBUTING.md) for the setup and the checks, and the reference for
+[how to release](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#releasing).
 
 ## License
 
