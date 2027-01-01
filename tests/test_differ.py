@@ -512,6 +512,126 @@ def test_wording_inside_a_keyword_that_is_compared_whole_is_a_warning() -> None:
     assert only(diff_input(before, after)).severity is WARNING
 
 
+# -- a oneOf with options that can overlap ------------------------------------------------
+
+NUMBERED: list[dict[str, Any]] = [{"const": i} for i in range(400)]
+EMAIL, PHONE = obj("email", email=STRING), obj("phone", phone=STRING)
+
+
+def _tagged(kind: str, **properties: object) -> dict[str, Any]:
+    """An option as pydantic writes it if its tag has a default: the tag is not required."""
+    return obj(kind={"type": "string", "const": kind, "default": kind}, **properties)
+
+
+def _pets(*options: dict[str, Any]) -> dict[str, Any]:
+    return {"oneOf": list(options), "discriminator": {"propertyName": "kind"}}
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"oneOf": [EMAIL, PHONE]}, {"oneOf": [PHONE, EMAIL]}),
+        ({"oneOf": [obj("a", "b")]}, {"oneOf": [obj("b", "a")]}),
+        ({"oneOf": [EMAIL, PHONE]}, {"oneOf": [obj("email", email=STRING, note=STRING), PHONE]}),
+        (_pets(_tagged("cat")), _pets(_tagged("cat"), _tagged("fish"))),
+        (
+            _pets(_tagged("cat"), _tagged("dog")),
+            _pets(_tagged("cat", age=INTEGER), _tagged("dog")),
+        ),
+        (
+            {"oneOf": [EMAIL, {**PHONE, "description": "Old"}]},
+            {"oneOf": [EMAIL, {**PHONE, "description": "New"}]},
+        ),
+        ({"oneOf": NUMBERED[:-1]}, {"oneOf": NUMBERED}),
+    ],
+)
+def test_harmless_changes_to_exclusive_options(before: object, after: object) -> None:
+    assert worst(diff_input(before, after)) in (None, INFO, WARNING)
+
+
+def test_exclusive_options_that_gain_or_lose_values() -> None:
+    limited = {"type": "string", "maxLength": 3}
+    before, after = {"oneOf": [limited, {"const": "abcd"}]}, {"oneOf": [STRING, {"const": "abcd"}]}
+    # The wider first option now accepts "abcd" as well, which makes that value invalid.
+    assert worst(diff_input(before, after)) is BREAKING
+    assert worst(diff_output(after, before)) is BREAKING
+    assert worst(diff_input({"oneOf": [STRING]}, {"oneOf": [STRING, STRING]})) is BREAKING
+
+
+def _nested_documents(kinds: int, keyword: str, **extra: object) -> dict[str, Any]:
+    """Node types that can all contain each other, which makes the number of paths explode."""
+    options = [{"$ref": f"#/$defs/N{i}"} for i in range(kinds)]
+    children = {"type": "array", "items": {keyword: options}}
+    nodes = {f"N{i}": obj("kind", kind={"const": i}, children=children) for i in range(kinds)}
+    root = obj(doc={"$ref": "#/$defs/N0"}, pick={"oneOf": [EMAIL, PHONE]}, **extra)
+    return tool(inputSchema={**root, "$defs": nodes})
+
+
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+def test_a_change_beside_a_recursive_union_is_compared_in_detail(keyword: str) -> None:
+    before, after = _nested_documents(8, keyword), _nested_documents(8, keyword, limit=INTEGER)
+    assert only(diff_tools(before, after)).message == "optional parameter added"
+
+
+def test_many_nullable_models_are_compared_in_detail() -> None:
+    def models(**extra: object) -> dict[str, Any]:
+        fields = {f"f{i}": {"anyOf": [STRING, NULL]} for i in range(20)}
+        names = [f"M{i}" for i in range(100)]
+        uses = {name: {"anyOf": [{"$ref": f"#/$defs/{name}"}, NULL]} for name in names}
+        definitions = {name: obj(**fields) for name in names}
+        return tool(inputSchema={**obj(**uses, **extra), "$defs": definitions})
+
+    assert only(diff_tools(models(), models(limit=INTEGER))).severity is WARNING
+
+
+def test_large_exclusive_unions_are_quick() -> None:
+    choices = [{"enum": [f"{i}-{j}" for j in range(300)]} for i in range(300)]
+    titled = [
+        {"oneOf": [{"const": f"{i}-{j}", "title": "T"} for j in range(40)]} for i in range(100)
+    ]
+    for options in (choices, titled):
+        started = time.monotonic()
+        assert worst(diff_input({"oneOf": options}, {"oneOf": [*options, NULL]})) is WARNING
+        assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"dependentRequired": {"a": ["b"]}}, {"dependentRequired": {"a": ["b", "c"]}}),
+        ({"dependencies": {"a": ["b"]}}, {"dependencies": {"a": ["b", "c"]}}),
+        (
+            {"not": {"dependentRequired": {"a": ["b"]}}},
+            {"not": {"dependentRequired": {"a": ["c"]}}},
+        ),
+    ],
+)
+def test_changed_dependencies_between_parameters(before: object, after: object) -> None:
+    for diff in (diff_input, diff_output):
+        assert worst(diff(before, after)) is BREAKING
+
+
+def test_changes_that_a_reference_or_pattern_cannot_reach() -> None:
+    external = {"$ref": "https://example.com/schema.json"}
+
+    def declared(**definitions: object) -> dict[str, Any]:
+        return tool(inputSchema={**obj(x=external), "$defs": definitions})
+
+    assert diff_tools(declared(A=STRING), declared(B=STRING, C=INTEGER)).changes == ()
+    patterns = {"type": "object", "patternProperties": {"^x-": STRING}}
+    assert worst(diff_input(patterns, {**patterns, **obj(y=STRING)})) is WARNING
+    assert worst(diff_input(patterns, {**patterns, **obj(**{"x-y": INTEGER})})) is BREAKING
+
+
+def test_a_reference_that_closes_what_it_refers_to() -> None:
+    def declared(**properties: object) -> dict[str, Any]:
+        reference = {"$ref": "#/$defs/Base", "unevaluatedProperties": False}
+        return tool(inputSchema={**obj(x=reference), "$defs": {"Base": obj(**properties)}})
+
+    assert worst(diff_tools(declared(a=STRING), declared(a=STRING, b=STRING))) is WARNING
+    assert worst(diff_tools(declared(a=STRING, b=STRING), declared(a=STRING))) is BREAKING
+
+
 # -- schemas nobody should send -----------------------------------------------------------
 
 MALFORMED: list[object] = [

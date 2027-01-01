@@ -27,6 +27,7 @@ from mcp_understudy._schema import (
     DEFINITIONS,
     IDENTITY,
     LOWER_BOUNDS,
+    MAPS,
     OPAQUE,
     UPPER_BOUNDS,
     Budget,
@@ -34,6 +35,7 @@ from mcp_understudy._schema import (
     TooComplexError,
     assertions,
     canonical,
+    has_default,
     is_number,
     is_restrictive,
     mapping,
@@ -270,10 +272,20 @@ class _Finding:
     after: JsonValue = None
     kind: ChangeKind = ChangeKind.SCHEMA
     drift: float | None = None
+    does_not_restrict: bool = False
+    """Whether it leaves the valid values as they are, or only affects undeclared keys."""
+
+    @property
+    def is_neutral(self) -> bool:
+        return (
+            self.does_not_restrict
+            or self.effect is _Effect.COSMETIC
+            or self.kind in (ChangeKind.DESCRIPTION, ChangeKind.METADATA)
+        )
 
 
 # Generous for real tools. It stops a hostile or generated schema from hanging a CI job.
-_MAX_STEPS: Final = 50_000
+_MAX_STEPS: Final = 150_000
 
 _SAFE_INTEGERS: Final = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
 
@@ -297,6 +309,8 @@ class _SchemaDiffer:
         self._direction = direction
         self._threshold = threshold
         self._in_progress: set[tuple[str, str]] = set()
+        self._matching: set[str] = set()
+        self._needs_both = False
 
     def diff(self) -> list[_Finding]:
         if canonical(self._old.root) == canonical(self._new.root):
@@ -329,24 +343,95 @@ class _SchemaDiffer:
     def _diff_exclusive_options(
         self, old: JsonObject, new: JsonObject, path: str
     ) -> Iterator[_Finding]:
-        """Report a changed ``oneOf`` whose options may overlap, which makes its effect unclear."""
+        """Report a changed ``oneOf`` whose effect a comparison by branches cannot tell.
 
-        def options(document: SchemaDocument, node: JsonObject) -> JsonObject:
-            keywords = [key for key in ("anyOf", "oneOf") if key in node]
-            return {key: restrictions(document.inline(node[key])) for key in keywords}
+        A value that fits two options of a ``oneOf`` is not valid. Taking such a schema apart
+        therefore makes it look wider than it is. That is harmless on the side that has to be
+        covered by the other: the old input, or the new output. The other side has to be exact.
+        """
+        directions = list(_Direction) if self._needs_both else [self._direction]
+        for direction in directions:
+            is_input = direction is _Direction.INPUT
+            document, node, other = (self._new, new, old) if is_input else (self._old, old, new)
+            for keyword in ("anyOf", "oneOf"):
+                if not document.has_overlap(node, keyword):
+                    continue
+                olds, news = old.get(keyword), new.get(keyword)
+                message = f"{keyword} changed, and its options may overlap"
+                if keyword == "oneOf" and keyword not in other:
+                    verb = "no longer" if is_input else "now"
+                    message = f"a value may {verb} match several options"
+                elif (
+                    isinstance(olds, list)
+                    and isinstance(news, list)
+                    and self._options_correspond(olds, news, path, keyword, direction)
+                ):
+                    continue
+                yield _Finding(_Effect.INCOMPATIBLE, path, message)
+                return
 
-        before, after = options(self._old, old), options(self._new, new)
-        if canonical(before) == canonical(after):
-            return
-        was_unclear, is_unclear = self._old.has_overlap(old), self._new.has_overlap(new)
-        if not was_unclear and not is_unclear:
-            return
-        effect, message = _Effect.INCOMPATIBLE, "oneOf changed, and its options may overlap"
-        if canonical(list(before.values())) == canonical(list(after.values())):
-            effect = _Effect.NARROWED if "oneOf" in after else _Effect.WIDENED
-            verb = "may no longer" if "oneOf" in after else "may now"
-            message = f"a value {verb} match more than one option"
-        yield _Finding(effect, path, message)
+    def _options_correspond(
+        self,
+        olds: list[JsonValue],
+        news: list[JsonValue],
+        path: str,
+        keyword: str,
+        direction: _Direction,
+    ) -> bool:
+        """Whether the options show that no valid value has become invalid, or the reverse."""
+        key = canonical([olds, news, keyword, direction.value])
+        if key in self._matching:
+            return True  # A recursive schema led back here. It holds if all the rest does.
+        is_input = direction is _Direction.INPUT
+        document, options = (self._new, news) if is_input else (self._old, olds)
+        # Start afresh. A pair that is already being compared may have changes that are fine where
+        # they are reported, but not in here.
+        outer, self._in_progress = self._in_progress, set()
+        self._matching.add(key)
+        try:
+            # A value must still fit an option. The branches show that, if the options are exact.
+            if (keyword == "anyOf" or any(map(document.is_inexact, options))) and not (
+                self._match_options(olds, news, path, direction, is_exclusive=False)
+            ):
+                return False
+            # And it must not fit another one that it did not fit before.
+            return keyword == "anyOf" or self._match_options(
+                olds, news, path, direction, is_exclusive=True
+            )
+        finally:
+            self._matching.remove(key)
+            self._in_progress = outer
+
+    def _match_options(
+        self,
+        olds: list[JsonValue],
+        news: list[JsonValue],
+        path: str,
+        direction: _Direction,
+        *,
+        is_exclusive: bool,
+    ) -> bool:
+        """Find a counterpart for each option that accepts as much, or if exclusive, no less."""
+        is_input = direction is _Direction.INPUT
+        by_new = is_input is is_exclusive
+        sources, targets = (news, olds) if by_new else (olds, news)
+        harmless = _Effect.NARROWED if by_new else _Effect.WIDENED
+        available = list(range(len(targets)))
+        outer, self._needs_both = self._needs_both, True
+        try:
+            for i, source in enumerate(sources):
+                for j in sorted(available, key=lambda j: j != i):
+                    before, after = (targets[j], source) if by_new else (source, targets[j])
+                    findings = self._diff_node(before, after, path)
+                    if all(found.is_neutral or found.effect is harmless for found in findings):
+                        if is_exclusive:
+                            available.remove(j)
+                        break
+                else:
+                    return False
+            return True
+        finally:
+            self._needs_both = outer
 
     # -- annotations ------------------------------------------------------------------
 
@@ -373,7 +458,9 @@ class _SchemaDiffer:
             elif keyword == "default" and self._direction is _Direction.INPUT:
                 # Calls that leave the parameter out now behave differently.
                 message = _describe_change("default", keyword in old, keyword in new)
-                yield _Finding(_Effect.COMPATIBLE, path, message, before, after)
+                yield _Finding(
+                    _Effect.COMPATIBLE, path, message, before, after, does_not_restrict=True
+                )
             else:
                 message = _describe_change(keyword, keyword in old, keyword in new)
                 hidden = _hidden_text_warning(_as_text(before), _as_text(after))
@@ -551,7 +638,7 @@ class _SchemaDiffer:
             kind = ChangeKind.SCHEMA
             message = _describe_change(keyword, before is not None, after is not None)
             if before is not None and after is not None:
-                is_map = keyword in ("patternProperties", "dependentSchemas")
+                is_map = keyword in MAPS
                 old_text = self._old.inline(before, is_map=is_map)
                 new_text = self._new.inline(after, is_map=is_map)
                 if canonical(old_text) == canonical(new_text):
@@ -576,15 +663,12 @@ class _SchemaDiffer:
         is_input = self._direction is _Direction.INPUT
         noun = "parameter" if is_input else "field"
 
-        def has_default(document: SchemaDocument, properties: JsonObject, name: str) -> bool:
-            return "default" in (document.resolve(properties.get(name, True)) or {})
-
         for name in _ordered_union(old_properties, new_properties, old_required, new_required):
             at = _join(path, name)
             was_required, is_required = name in old_required, name in new_required
             # Some libraries list a parameter as required although it has a default, and accept
             # calls without it. Others reject those, so it is worth a warning but not an alarm.
-            is_excused = is_input and is_required and has_default(self._new, new_properties, name)
+            is_excused = is_input and is_required and has_default(self._new, new, name)
             existed = name in old_properties or was_required
             exists = name in new_properties or is_required
             before, after = old_properties.get(name), new_properties.get(name)
@@ -603,11 +687,19 @@ class _SchemaDiffer:
                 effect = _Effect.WIDENED if widens else _Effect.NARROWED
                 if is_excused:
                     effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
-                yield _Finding(effect, at, message, after=after, kind=ChangeKind.ADDED)
+                was_open = not is_restrictive(old.get("additionalProperties"))
+                yield _Finding(
+                    effect,
+                    at,
+                    message,
+                    after=after,
+                    kind=ChangeKind.ADDED,
+                    does_not_restrict=was_open and not is_required,
+                )
                 # In a typed map every key was already described, by the map's value type.
                 if isinstance(values := old.get("additionalProperties"), dict) and values:
                     yield from self._diff_node(values, new_properties.get(name, True), at)
-                if mapping(old, "patternProperties"):
+                if any(_may_match(pattern, name) for pattern in mapping(old, "patternProperties")):
                     message = f"patternProperties may already have described this {noun}"
                     yield _Finding(_Effect.INCOMPATIBLE, at, message)
                 continue
@@ -617,12 +709,7 @@ class _SchemaDiffer:
                 if is_excused:
                     effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
                 yield _Finding(effect, at, message, was_required, is_required)
-            elif (
-                is_input
-                and is_required
-                and has_default(self._old, old_properties, name)
-                and not is_excused
-            ):
+            elif is_input and is_required and has_default(self._old, old, name) and not is_excused:
                 message = f"required {noun} no longer has a default"
                 yield _Finding(_Effect.NARROWED, at, message, True, True)
             # A name can be required without being described. It then allows what any other does.
@@ -663,7 +750,9 @@ class _SchemaDiffer:
             else:
                 effect = _Effect.NARROWED if closed else _Effect.WIDENED
             message = f"undeclared properties are {'no longer' if closed else 'now'} allowed"
-            yield _Finding(effect, path, message, before, after)
+            # Closing takes values away, which cannot make an option overlap with another one.
+            is_harmless = closed is (self._direction is _Direction.INPUT)
+            yield _Finding(effect, path, message, before, after, does_not_restrict=is_harmless)
 
     def _diff_items(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
         old_rest, new_rest = old.get("items", True), new.get("items", True)
@@ -684,6 +773,12 @@ class _SchemaDiffer:
             message = "items changed next to unevaluatedItems"
             yield _Finding(_Effect.INCOMPATIBLE, path, message, old_first, new_first)
         yield from self._diff_node(old_rest, new_rest, f"{path}[]")
+
+
+def _may_match(pattern: str, name: str) -> bool:
+    """Whether a pattern could match a name. Both come from the server, so it is not executed."""
+    start = re.match(r"\^([\w-]+)(?![\w*?{-])", pattern)
+    return start is None or "|" in pattern or name.startswith(start.group(1))
 
 
 def _rest_of(keyword: str) -> tuple[str, ...]:

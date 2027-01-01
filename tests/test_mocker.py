@@ -261,6 +261,31 @@ async def test_pattern_from_another_language_disables_only_itself() -> None:
         assert result["isError"] is is_error, arguments
 
 
+@pytest.mark.parametrize(
+    ("schema", "value", "is_error"),
+    [
+        ({"oneOf": [{"pattern": r"^\p{L}+$"}, {"pattern": r"^\d+$"}]}, "123", False),
+        ({"oneOf": [{"pattern": r"^\p{L}$"}, {"pattern": r"^\p{N}$"}]}, "1", False),
+        ({"not": {"pattern": r"\p{C}"}}, "abc", False),
+        ({"if": {"pattern": r"\p{L}"}, "then": {"maxLength": 1}}, "123", False),
+        ({"type": "array", "contains": {"pattern": r"\p{L}"}, "maxContains": 1}, ["a", "1"], False),
+        ({"const": {"pattern": r"\p{L}"}}, {"pattern": r"\p{L}"}, False),
+        ({"patternProperties": {r"^\p{L}": STRING}, "additionalProperties": False}, {"é": 3}, True),
+        ({"oneOf": [{"pattern": r"^\p{L}+$"}, {"type": "integer"}]}, None, False),
+    ],
+)
+async def test_unreadable_pattern_never_rejects_what_could_be_valid(
+    schema: dict[str, Any], value: object, is_error: bool
+) -> None:
+    result = _sdk._dump(await _respond(tool(inputSchema=obj("x", x=schema)), x=value))
+    assert result["isError"] is is_error
+
+
+async def test_default_behind_a_reference_counts_as_well() -> None:
+    schema = {**obj("x", x={"$ref": "#/$defs/D"}), "$defs": {"D": {**STRING, "default": "a"}}}
+    assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is False
+
+
 async def test_recorded_links_keep_their_exact_address() -> None:
     link = {"type": "resource_link", "name": "a", "uri": "HTTP://Example.com"}
     sample = {"tool": "t", "arguments": {}, "response": {"content": [link]}}

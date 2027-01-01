@@ -27,6 +27,7 @@ from starlette.routing import Route
 
 from mcp_understudy import _sdk
 from mcp_understudy._schema import (
+    MAPS,
     Budget,
     SchemaDocument,
     TooComplexError,
@@ -50,6 +51,12 @@ if TYPE_CHECKING:
 
 SYNTHETIC_KEY: Final = "mcp-understudy/synthetic"
 HTTP_PATH: Final = "/mcp"
+
+# Keywords with values that are data, even if they look like a schema.
+_PLAIN_VALUES: Final = frozenset({"enum", "const", "default", "examples"})
+
+# Following references to a default takes a step or two for each missing parameter.
+_MAX_LOOKUPS: Final = 10**9
 
 _LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -289,8 +296,32 @@ def _validator(
     It yields nothing if the schema itself cannot be used: a real server with a faulty schema
     still answers calls. Remote references are never fetched, since the mock is for offline use.
     """
-    readable = _without_foreign_patterns(schema)
-    schema = readable if isinstance(readable, dict) else {}
+    patterns = {pattern for pattern in _patterns(schema) if not _is_readable(pattern)}
+    if not patterns:
+        return _strict_validator(schema, apply_defaults=apply_defaults)
+
+    # Most of these are valid in JavaScript, such as "\\p{L}", so the real server can use them.
+    logger.warning("not checking patterns that Python cannot read: %s", ", ".join(sorted(patterns)))
+    # Whether they match is unknown, so a value is only wrong if it is wrong either way.
+    checks = [
+        _strict_validator(
+            _with_patterns(schema, {pattern: f"{stand_in}{{{i}}}" for i, pattern in numbered}),
+            apply_defaults=apply_defaults,
+        )
+        for numbered in [list(enumerate(sorted(patterns), start=1))]
+        for stand_in in ("(?:)", "(?!)")
+    ]
+
+    def problems(value: JsonValue) -> Iterator[str]:
+        found = [list(check(value)) for check in checks]
+        yield from found[0] if all(found) else ()
+
+    return problems
+
+
+def _strict_validator(
+    schema: JsonObject, *, apply_defaults: bool
+) -> Callable[[JsonValue], Iterator[str]]:
     validator_class = validators.validator_for(schema, default=validators.Draft202012Validator)
     try:
         validator_class.check_schema(schema)
@@ -298,7 +329,8 @@ def _validator(
         logger.warning("not validating against an invalid schema: %s", error.message)
         return lambda _value: iter(())
     if apply_defaults and (check := validator_class.VALIDATORS.get("required")) is not None:
-        checks = {"required": _without_defaults(check)}
+        document = SchemaDocument(schema, Budget(_MAX_LOOKUPS))
+        checks = {"required": _without_defaults(check, document)}
         validator_class = validators.extend(validator_class, checks)  # type: ignore[no-untyped-call]
     validator = validator_class(schema, registry=Registry())
 
@@ -312,26 +344,50 @@ def _validator(
     return problems
 
 
-def _without_foreign_patterns(value: JsonValue) -> JsonValue:
-    """Drop regular expressions that Python cannot read, and keep the rest of the schema.
-
-    Most of them are valid in JavaScript, such as ``\\p{L}``, so the real server can use them.
-    """
+def _patterns(value: JsonValue, *, is_map: bool = False) -> Iterator[str]:
+    """Every regular expression in a schema."""
     if isinstance(value, list):
-        return [_without_foreign_patterns(item) for item in value]
+        for item in value:
+            yield from _patterns(item)
     if not isinstance(value, dict):
-        return value
-    result = {key: _without_foreign_patterns(item) for key, item in value.items()}
-    if isinstance(pattern := value.get("pattern"), str) and not _is_readable(pattern):
-        logger.warning("not checking a pattern that Python cannot read: %s", pattern)
-        del result["pattern"]
-    patterns = value.get("patternProperties")
-    if isinstance(patterns, dict) and not all(map(_is_readable, patterns)):
-        logger.warning("not checking patternProperties that Python cannot read")
-        # Without them, it is unknown which of the other keys are allowed.
-        for keyword in ("patternProperties", "additionalProperties", "unevaluatedProperties"):
-            result.pop(keyword, None)
-    return result
+        return
+    if not is_map:
+        if isinstance(pattern := value.get("pattern"), str):
+            yield pattern
+        yield from mapping(value, "patternProperties")
+    for key, item in value.items():
+        if is_map or key not in _PLAIN_VALUES:
+            yield from _patterns(item, is_map=not is_map and key in MAPS)
+
+
+def _with_patterns(schema: JsonObject, replacements: dict[str, str]) -> JsonObject:
+    """The schema with some of its regular expressions replaced."""
+
+    def replace(value: JsonValue, *, is_map: bool = False) -> JsonValue:
+        if isinstance(value, list):
+            return [replace(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result: JsonObject = {}
+        for key, item in value.items():
+            is_unclear = not is_map and any(
+                pattern in replacements for pattern in _patterns({key: item})
+            )
+            if is_unclear and key == "contains":
+                continue  # Each item can match or not, so the number of matches is unknown.
+            if is_unclear and key == "oneOf" and "anyOf" not in value:
+                key = "anyOf"  # Likewise, for the number of options.
+            if not is_map and key in _PLAIN_VALUES:
+                result[key] = item
+            elif not is_map and key == "pattern" and isinstance(item, str):
+                result[key] = replacements.get(item, item)
+            elif not is_map and key == "patternProperties" and isinstance(item, dict):
+                result[key] = {replacements.get(k, k): replace(v) for k, v in item.items()}
+            else:
+                result[key] = replace(item, is_map=not is_map and key in MAPS)
+        return result
+
+    return mapping({"schema": replace(schema)}, "schema")
 
 
 def _is_readable(pattern: str) -> bool:
@@ -342,11 +398,11 @@ def _is_readable(pattern: str) -> bool:
     return True
 
 
-def _without_defaults(check: Callable[..., Any]) -> Callable[..., Any]:
+def _without_defaults(check: Callable[..., Any], document: SchemaDocument) -> Callable[..., Any]:
     """The check of the ``required`` keyword, for only those properties that have no default."""
 
     def required(validator: Any, names: Any, instance: Any, schema: Any) -> Any:  # noqa: ANN401
-        needed = [name for name in names if not has_default(schema, name)]
+        needed = [name for name in names if not has_default(document, schema, name)]
         return check(validator, needed, instance, schema)
 
     return required

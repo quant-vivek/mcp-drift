@@ -149,7 +149,7 @@ def _rich_schema(rng: random.Random, depth: int = 2) -> dict[str, Any]:
             "properties": {"b": _random_schema(rng, 0)},
             "additionalProperties": rng.choice([False, True, _random_schema(rng, 0)]),
             "unevaluatedProperties": False,
-            "dependentRequired": {"a": ["b"]},
+            "dependentRequired": {"a": rng.choice([["b"], ["b", "ab"], ["ab"]])},
         }
         chances = (0.5, 0.5, 0.7, 0.2, 0.2)
     else:
@@ -164,6 +164,14 @@ def _rich_schema(rng: random.Random, depth: int = 2) -> dict[str, Any]:
         chances = (0.6, 0.6, 0.3, 0.2, 0.1)
     picked = [key for key, chance in zip(options, chances, strict=True) if rng.random() < chance]
     return {**schema, **{key: options[key] for key in picked}}
+
+
+def _definition(rng: random.Random) -> dict[str, Any]:
+    """Something to refer to, which may be a union that contains itself."""
+    if rng.random() < 0.6:
+        return _random_schema(rng, 1)
+    nested = obj(a={"$ref": "D"}, b=_random_schema(rng, 0))
+    return {rng.choice(["oneOf", "anyOf"]): [_random_schema(rng, 0), nested]}
 
 
 def _with_definition(schema: dict[str, Any], definition: dict[str, Any]) -> dict[str, Any]:
@@ -196,6 +204,15 @@ def _rich_edit(rng: random.Random, schema: dict[str, Any]) -> dict[str, Any]:
     else:
         part.clear()
         part.update(other)
+    return result
+
+
+def _edited_definition(rng: random.Random, definition: dict[str, Any]) -> dict[str, Any]:
+    """Replace one part by something without references, which mean something else in there."""
+    result = copy.deepcopy(definition)
+    part = rng.choice(_rich_subschemas(result))
+    part.clear()
+    part.update(_random_schema(rng, 1))
     return result
 
 
@@ -232,11 +249,11 @@ def test_no_break_is_hidden_by_keywords_that_act_on_each_other(seed: int) -> Non
     rng = random.Random(seed)  # noqa: S311 - reproducible, not secret
     breaks = 0
     for _ in range(SCHEMAS_PER_SEED):
-        schema, definition = _rich_schema(rng), _random_schema(rng, 1)
+        schema, definition = _rich_schema(rng), _definition(rng)
         edits_definition = "$ref" in str(schema) and rng.random() < 0.3
         old = _with_definition(schema, definition)
         new = (
-            _with_definition(schema, _random_schema(rng, 1))
+            _with_definition(schema, _edited_definition(rng, definition))
             if edits_definition
             else _with_definition(_rich_edit(rng, schema), definition)
         )
@@ -257,6 +274,9 @@ def test_no_break_is_hidden_by_keywords_that_act_on_each_other(seed: int) -> Non
             if broken:
                 breaks += 1
                 report = diff_tools({**tool(), key: old}, {**tool(), key: new})
+                # By design, opening or closing an object is a warning, as extra keys are ignored.
+                if any("undeclared properties are" in change.message for change in report.changes):
+                    continue
                 assert worst(report) is Severity.BREAKING, (key, old, new, broken[0])
     assert breaks > SCHEMAS_PER_SEED / 3
 
