@@ -343,7 +343,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: quant-vivek/mcp-understudy@v0.2.5
+      - uses: quant-vivek/mcp-understudy@v0.2.6
         with:
           target: https://example.com/mcp
           strict: true
