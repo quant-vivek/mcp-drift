@@ -55,8 +55,8 @@ HTTP_PATH: Final = "/mcp"
 # Keywords with values that are data, even if they look like a schema.
 _PLAIN_VALUES: Final = frozenset({"enum", "const", "default", "examples"})
 
-# Following references to a default takes a step or two for each missing parameter.
-_MAX_LOOKUPS: Final = 10**9
+# Following references to a default takes a few steps. This stops a hostile schema.
+_MAX_LOOKUP_STEPS: Final = 1_000
 
 _LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -297,26 +297,13 @@ def _validator(
     still answers calls. Remote references are never fetched, since the mock is for offline use.
     """
     patterns = {pattern for pattern in _patterns(schema) if not _is_readable(pattern)}
-    if not patterns:
-        return _strict_validator(schema, apply_defaults=apply_defaults)
-
-    # Most of these are valid in JavaScript, such as "\\p{L}", so the real server can use them.
-    logger.warning("not checking patterns that Python cannot read: %s", ", ".join(sorted(patterns)))
-    # Whether they match is unknown, so a value is only wrong if it is wrong either way.
-    checks = [
-        _strict_validator(
-            _with_patterns(schema, {pattern: f"{stand_in}{{{i}}}" for i, pattern in numbered}),
-            apply_defaults=apply_defaults,
-        )
-        for numbered in [list(enumerate(sorted(patterns), start=1))]
-        for stand_in in ("(?:)", "(?!)")
-    ]
-
-    def problems(value: JsonValue) -> Iterator[str]:
-        found = [list(check(value)) for check in checks]
-        yield from found[0] if all(found) else ()
-
-    return problems
+    if patterns:
+        # Most of these are valid in JavaScript, such as "\\p{L}", so the real server can use them.
+        names = ", ".join(sorted(patterns))
+        logger.warning("not checking patterns that Python cannot read: %s", names)
+        loose = _Loosener(schema, patterns).loosen(schema)
+        schema = loose if isinstance(loose, dict) else {}
+    return _strict_validator(schema, apply_defaults=apply_defaults)
 
 
 def _strict_validator(
@@ -329,8 +316,7 @@ def _strict_validator(
         logger.warning("not validating against an invalid schema: %s", error.message)
         return lambda _value: iter(())
     if apply_defaults and (check := validator_class.VALIDATORS.get("required")) is not None:
-        document = SchemaDocument(schema, Budget(_MAX_LOOKUPS))
-        checks = {"required": _without_defaults(check, document)}
+        checks = {"required": _without_defaults(check, schema)}
         validator_class = validators.extend(validator_class, checks)  # type: ignore[no-untyped-call]
     validator = validator_class(schema, registry=Registry())
 
@@ -344,50 +330,77 @@ def _strict_validator(
     return problems
 
 
-def _patterns(value: JsonValue, *, is_map: bool = False) -> Iterator[str]:
-    """Every regular expression in a schema."""
+def _patterns(value: JsonValue, *, is_map: bool = False, only_names: bool = False) -> Iterator[str]:
+    """Every regular expression in a schema, or only those for the names of properties."""
     if isinstance(value, list):
         for item in value:
-            yield from _patterns(item)
+            yield from _patterns(item, only_names=only_names)
     if not isinstance(value, dict):
         return
     if not is_map:
-        if isinstance(pattern := value.get("pattern"), str):
+        if isinstance(pattern := value.get("pattern"), str) and not only_names:
             yield pattern
         yield from mapping(value, "patternProperties")
     for key, item in value.items():
         if is_map or key not in _PLAIN_VALUES:
-            yield from _patterns(item, is_map=not is_map and key in MAPS)
+            is_inner_map = not is_map and key in MAPS
+            yield from _patterns(item, is_map=is_inner_map, only_names=only_names)
 
 
-def _with_patterns(schema: JsonObject, replacements: dict[str, str]) -> JsonObject:
-    """The schema with some of its regular expressions replaced."""
+class _Loosener:
+    """Makes a schema accept everything that it might accept, whatever its unreadable patterns mean.
 
-    def replace(value: JsonValue, *, is_map: bool = False) -> JsonValue:
+    Leaving out a pattern accepts more, but not if it stands where a match makes a value invalid,
+    or is counted. There, the whole keyword is left out.
+    """
+
+    def __init__(self, root: JsonObject, patterns: set[str]) -> None:
+        self._patterns = patterns
+        self._has_unclear_names = any(
+            pattern in patterns for pattern in _patterns(root, only_names=True)
+        )
+
+    def _is_unclear(self, *parts: JsonValue) -> bool:
+        """Whether a part depends on such a pattern, or may do so through another keyword."""
+        through = ["$ref", *(["unevaluatedProperties"] if self._has_unclear_names else [])]
+        return any(
+            any(keyword in json.dumps(part) for keyword in through)
+            or not self._patterns.isdisjoint(_patterns(part))
+            for part in parts
+        )
+
+    def loosen(self, value: JsonValue, *, is_map: bool = False) -> JsonValue:
         if isinstance(value, list):
-            return [replace(item) for item in value]
+            return [self.loosen(item) for item in value]
         if not isinstance(value, dict):
             return value
-        result: JsonObject = {}
-        for key, item in value.items():
-            is_unclear = not is_map and any(
-                pattern in replacements for pattern in _patterns({key: item})
-            )
-            if is_unclear and key == "contains":
-                continue  # Each item can match or not, so the number of matches is unknown.
-            if is_unclear and key == "oneOf" and "anyOf" not in value:
-                key = "anyOf"  # Likewise, for the number of options.
-            if not is_map and key in _PLAIN_VALUES:
-                result[key] = item
-            elif not is_map and key == "pattern" and isinstance(item, str):
-                result[key] = replacements.get(item, item)
-            elif not is_map and key == "patternProperties" and isinstance(item, dict):
-                result[key] = {replacements.get(k, k): replace(v) for k, v in item.items()}
-            else:
-                result[key] = replace(item, is_map=not is_map and key in MAPS)
-        return result
+        if is_map:
+            return {name: self.loosen(item) for name, item in value.items()}
 
-    return mapping({"schema": replace(schema)}, "schema")
+        node = dict(value)
+        if node.get("pattern") in self._patterns:
+            del node["pattern"]
+        for group in (("not",), ("if", "then", "else"), ("contains", "minContains", "maxContains")):
+            if group[0] in node and self._is_unclear(node[group[0]]):
+                for keyword in group:
+                    node.pop(keyword, None)
+                node.pop("unevaluatedItems", None)
+        if "oneOf" in node and self._is_unclear(node["oneOf"]):
+            options = node.pop("oneOf")
+            node.setdefault("anyOf", options)
+        if self._has_unclear_names:
+            node.pop("unevaluatedProperties", None)
+        named = mapping(node, "patternProperties")
+        if unclear := [named[pattern] for pattern in named if pattern in self._patterns]:
+            node["patternProperties"] = {
+                pattern: item for pattern, item in named.items() if pattern not in self._patterns
+            }
+            if "additionalProperties" in node:
+                node["additionalProperties"] = {"anyOf": [node["additionalProperties"], *unclear]}
+        return {
+            key: item if key in _PLAIN_VALUES else self.loosen(item, is_map=key in MAPS)
+            for key, item in node.items()
+        }
 
 
 def _is_readable(pattern: str) -> bool:
@@ -398,11 +411,20 @@ def _is_readable(pattern: str) -> bool:
     return True
 
 
-def _without_defaults(check: Callable[..., Any], document: SchemaDocument) -> Callable[..., Any]:
+def _without_defaults(check: Callable[..., Any], root: JsonObject) -> Callable[..., Any]:
     """The check of the ``required`` keyword, for only those properties that have no default."""
+    budget = Budget(0)
+    document = SchemaDocument(root, budget)
+
+    def is_needed(schema: Any, name: str) -> bool:  # noqa: ANN401
+        budget.refill(_MAX_LOOKUP_STEPS)
+        try:
+            return not has_default(document, schema, name)
+        except (TooComplexError, RecursionError):
+            return True
 
     def required(validator: Any, names: Any, instance: Any, schema: Any) -> Any:  # noqa: ANN401
-        needed = [name for name in names if not has_default(document, schema, name)]
+        needed = [name for name in names if name in instance or is_needed(schema, name)]
         return check(validator, needed, instance, schema)
 
     return required

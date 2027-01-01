@@ -356,7 +356,8 @@ class _SchemaDiffer:
             for keyword in ("anyOf", "oneOf"):
                 if not document.has_overlap(node, keyword):
                     continue
-                olds, news = old.get(keyword), new.get(keyword)
+                # Without a union, the whole schema is the only option.
+                olds, news = (side.get(keyword, [side]) for side in (old, new))
                 message = f"{keyword} changed, and its options may overlap"
                 if keyword == "oneOf" and keyword not in other:
                     verb = "no longer" if is_input else "now"
@@ -364,7 +365,7 @@ class _SchemaDiffer:
                 elif (
                     isinstance(olds, list)
                     and isinstance(news, list)
-                    and self._options_correspond(olds, news, path, keyword, direction)
+                    and self._options_correspond(olds, news, path, keyword, direction, node)
                 ):
                     continue
                 yield _Finding(_Effect.INCOMPATIBLE, path, message)
@@ -377,6 +378,7 @@ class _SchemaDiffer:
         path: str,
         keyword: str,
         direction: _Direction,
+        node: JsonObject,
     ) -> bool:
         """Whether the options show that no valid value has become invalid, or the reverse."""
         key = canonical([olds, news, keyword, direction.value])
@@ -391,13 +393,11 @@ class _SchemaDiffer:
         try:
             # A value must still fit an option. The branches show that, if the options are exact.
             if (keyword == "anyOf" or any(map(document.is_inexact, options))) and not (
-                self._match_options(olds, news, path, direction, is_exclusive=False)
+                self._match_options(olds, news, path, direction, None)
             ):
                 return False
             # And it must not fit another one that it did not fit before.
-            return keyword == "anyOf" or self._match_options(
-                olds, news, path, direction, is_exclusive=True
-            )
+            return keyword == "anyOf" or self._match_options(olds, news, path, direction, node)
         finally:
             self._matching.remove(key)
             self._in_progress = outer
@@ -408,11 +408,15 @@ class _SchemaDiffer:
         news: list[JsonValue],
         path: str,
         direction: _Direction,
-        *,
-        is_exclusive: bool,
+        union: JsonObject | None,
     ) -> bool:
-        """Find a counterpart for each option that accepts as much, or if exclusive, no less."""
-        is_input = direction is _Direction.INPUT
+        """Find a counterpart for each option.
+
+        For an exclusive ``union``, that is one which already accepted everything the option does.
+        Otherwise, it is one that accepts everything the option did.
+        """
+        is_input, is_exclusive = direction is _Direction.INPUT, union is not None
+        document = self._new if is_input else self._old
         by_new = is_input is is_exclusive
         sources, targets = (news, olds) if by_new else (olds, news)
         harmless = _Effect.NARROWED if by_new else _Effect.WIDENED
@@ -428,7 +432,8 @@ class _SchemaDiffer:
                             available.remove(j)
                         break
                 else:
-                    return False
+                    if union is None or not document.is_distinct(union, i):
+                        return False
             return True
         finally:
             self._needs_both = outer
@@ -687,7 +692,9 @@ class _SchemaDiffer:
                 effect = _Effect.WIDENED if widens else _Effect.NARROWED
                 if is_excused:
                     effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
-                was_open = not is_restrictive(old.get("additionalProperties"))
+                was_open = not is_restrictive(old.get("additionalProperties")) and (
+                    not is_restrictive(old.get("unevaluatedProperties"))
+                )
                 yield _Finding(
                     effect,
                     at,

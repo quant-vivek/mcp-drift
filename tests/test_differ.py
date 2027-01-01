@@ -506,6 +506,18 @@ def test_changes_behind_every_kind_of_reference(
     assert worst(diff_tools(declared(STRING), declared(STRING, title="New"))) in (None, INFO)
 
 
+@pytest.mark.parametrize(
+    "reference", ["root.json#/$defs/City", "https://ex.com/root.json#/$defs/City", "#/$defs/City"]
+)
+def test_references_by_the_address_of_the_schema_itself(reference: str) -> None:
+    def declared(code: object) -> dict[str, Any]:
+        root = {"$id": "https://ex.com/root.json", **obj(x={"$ref": reference})}
+        return tool(inputSchema={**root, "$defs": {"City": obj(code=code)}})
+
+    change = only(diff_tools(declared(STRING), declared(INTEGER)))
+    assert (change.severity, change.path) == (BREAKING, "inputSchema.x.code")
+
+
 def test_wording_inside_a_keyword_that_is_compared_whole_is_a_warning() -> None:
     before = {"type": "string", "not": {"const": "a", "description": "Old"}}
     after = {"type": "string", "not": {"const": "a", "description": "New"}}
@@ -531,6 +543,8 @@ def _pets(*options: dict[str, Any]) -> dict[str, Any]:
     ("before", "after"),
     [
         ({"oneOf": [EMAIL, PHONE]}, {"oneOf": [PHONE, EMAIL]}),
+        ({"oneOf": [EMAIL, PHONE]}, {"oneOf": [NULL, EMAIL, PHONE]}),
+        ({"oneOf": [EMAIL, PHONE]}, {"anyOf": [{"oneOf": [EMAIL, PHONE]}, NULL]}),
         ({"oneOf": [obj("a", "b")]}, {"oneOf": [obj("b", "a")]}),
         ({"oneOf": [EMAIL, PHONE]}, {"oneOf": [obj("email", email=STRING, note=STRING), PHONE]}),
         (_pets(_tagged("cat")), _pets(_tagged("cat"), _tagged("fish"))),
@@ -547,6 +561,18 @@ def _pets(*options: dict[str, Any]) -> dict[str, Any]:
 )
 def test_harmless_changes_to_exclusive_options(before: object, after: object) -> None:
     assert worst(diff_input(before, after)) in (None, INFO, WARNING)
+
+
+def test_an_output_that_loses_a_distinct_exclusive_option() -> None:
+    before, after = {"oneOf": [NULL, EMAIL, PHONE]}, {"oneOf": [EMAIL, PHONE]}
+    assert worst(diff_output(before, after)) is WARNING
+
+
+def test_an_exclusive_option_that_was_closed_and_gains_a_field() -> None:
+    for closed in ({"additionalProperties": False}, {"unevaluatedProperties": False}):
+        before = {"oneOf": [obj(a=STRING) | closed, obj("c", c=STRING)]}
+        after = {"oneOf": [obj(a=STRING, c=STRING) | closed, obj("c", c=STRING)]}
+        assert worst(diff_input(before, after)) is BREAKING
 
 
 def test_exclusive_options_that_gain_or_lose_values() -> None:

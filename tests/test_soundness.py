@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 
 from helpers import diff_input, diff_output, diff_tools, obj, tool, worst
 from mcp_understudy import Severity
+from mcp_understudy.mocker import _validator
 
 SCHEMAS_PER_SEED = 300
 
@@ -315,3 +316,65 @@ def test_a_schema_never_differs_from_itself() -> None:
     for _ in range(SCHEMAS_PER_SEED):
         schema = _random_schema(rng)
         assert diff_input(schema, copy.deepcopy(schema)).changes == ()
+
+
+# -- the mock, with patterns that Python cannot read ---------------------------------------
+
+# In JavaScript, these are "a" and "b" with a name. Python has another syntax for names.
+FOREIGN = {"(?<x>a)": "a", "(?<y>b)": "b"}
+
+
+def _foreign_schema(rng: random.Random, depth: int = 3) -> dict[str, Any]:
+    def part() -> dict[str, Any]:
+        return _foreign_schema(rng, depth - 1)
+
+    if not depth or rng.random() < 0.3:
+        pattern = {"pattern": rng.choice([*FOREIGN, "c"])}
+        return rng.choice([pattern, pattern, {"type": "string"}, {"type": "integer"}, {}])
+    names = {rng.choice([*FOREIGN]): part(), "c": part()}
+    return rng.choice(
+        [
+            {"not": part()},
+            {"if": part(), "then": part(), "else": part()},
+            {"oneOf": [part(), part()]},
+            {"anyOf": [part(), part()], "oneOf": [part(), part()]},
+            {"allOf": [part(), part()]},
+            {"contains": part(), "maxContains": 1, "unevaluatedItems": part()},
+            {"items": part()},
+            {"$ref": "#/$defs/D"},
+            {"not": {"$ref": "#/$defs/D"}},
+            {"properties": {"c": part()}, "unevaluatedProperties": False, **part()},
+            {"patternProperties": names, "additionalProperties": rng.choice([False, part()])},
+        ]
+    )
+
+
+def _as_python(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_as_python(item) for item in value]
+    if isinstance(value, dict):
+        return {FOREIGN.get(key, key): _as_python(item) for key, item in value.items()}
+    return FOREIGN.get(value, value) if isinstance(value, str) else value
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_mock_never_rejects_a_valid_call_for_a_pattern_it_cannot_read(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - reproducible, not secret
+    texts = ["", "a", "b", "ab", "c", "ac"]
+    rejected = 0
+    for _ in range(SCHEMAS_PER_SEED):
+        schema = {**_foreign_schema(rng), "$defs": {"D": {"not": _foreign_schema(rng, 0)}}}
+        problems = _validator(schema)
+        meant = Draft202012Validator(_as_python(schema))
+        for _ in range(20):
+            value: Any = rng.choice(
+                [
+                    rng.choice([*texts, 1, None]),
+                    [rng.choice([*texts, 1]) for _ in range(rng.randint(0, 3))],
+                    {name: rng.choice([*texts, 1]) for name in texts if rng.random() < 0.4},
+                ]
+            )
+            if problem := next(problems(value), None):
+                rejected += 1
+                assert not meant.is_valid(value), (schema, value, problem)
+    assert rejected > SCHEMAS_PER_SEED  # It still checks what it can.

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeGuard
-from urllib.parse import unquote
+from urllib.parse import unquote, urldefrag, urljoin
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,6 +27,9 @@ class Budget:
     """Counts steps, so that a hostile or generated schema cannot hang the caller."""
 
     def __init__(self, steps: int) -> None:
+        self._remaining = steps
+
+    def refill(self, steps: int) -> None:
         self._remaining = steps
 
     def spend(self) -> None:
@@ -103,6 +106,7 @@ _GROUPS: Final = (
 )
 
 _MAX_PAIRS: Final = 20_000
+_MAX_OPTIONS: Final = 500
 
 
 class SchemaDocument:
@@ -114,6 +118,8 @@ class SchemaDocument:
         self.has_loose_ends = False
         """Whether a reference was met whose target is unknown, or not known for certain."""
         self._has_one_of = False
+        base = root.get("$id")
+        self._base = urldefrag(base).url if isinstance(base, str) else ""
         self._named = self._find_names()
 
     def _find_names(self) -> dict[str, JsonValue]:
@@ -130,16 +136,25 @@ class SchemaDocument:
             name = value.get("$id")
             if isinstance(name, str) and value is not self.root:
                 # The same name twice leaves open which one is meant.
+                name = self._address(name)
                 named[name] = None if name in named else value
                 is_embedded = is_embedded or not name.startswith("#")
             for keyword in ("$anchor", "$dynamicAnchor"):
                 if isinstance(anchor := value.get(keyword), str) and not is_embedded:
-                    named[f"#{anchor}"] = None if f"#{anchor}" in named else value
+                    anchor = self._address(f"#{anchor}")
+                    named[anchor] = None if anchor in named else value
             reference = value.get("$ref")
             if is_embedded and isinstance(reference, str) and reference.startswith("#"):
                 self.has_loose_ends = True  # Relative to the embedded schema, not to the root.
             todo.extend((item, is_embedded) for item in value.values())
         return named
+
+    def _address(self, reference: str) -> str:
+        """A reference in full, as far as the address of the schema is known."""
+        try:
+            return urljoin(self._base, reference) if self._base else reference
+        except ValueError:
+            return reference
 
     def definitions(self) -> str:
         """A text form of all definitions that changes when one of them restricts other values."""
@@ -239,13 +254,30 @@ class SchemaDocument:
         if keyword == "anyOf" or len(nodes) < 2:
             return False
 
+        contents, tag = self._describe(node, nodes)
+        return may_share_values(contents, tag)
+
+    def is_distinct(self, node: JsonObject, index: int) -> bool:
+        """Whether it is certain that one option of a ``oneOf`` shares no value with the others."""
+        options = node.get("oneOf")
+        nodes = [self.resolve(option) for option in options] if isinstance(options, list) else []
+        if None in nodes:
+            return False
+        contents, tag = self._describe(node, [option for option in nodes if option is not None])
+        one = contents.pop(index)
+        return not any(may_share_values([one, other], tag) for other in contents)
+
+    def _describe(
+        self, node: JsonObject, options: list[JsonObject]
+    ) -> tuple[list[Contents], JsonValue]:
+        """What the options of a union accept, and the name of the property that tags them."""
         tag = mapping(node, "discriminator").get("propertyName")
-        split = [self.branches(option) for option in nodes]
+        split = [self.branches(option) for option in options]
         # Only a property that is always there can rule out that two options share a value. That
         # includes the tag of a union, which some libraries do not list as required.
         names = {name for group in split for one in group for name in string_list(one, "required")}
         names |= {tag} if isinstance(tag, str) else set()
-        return may_share_values([self._contents(group, names) for group in split], tag)
+        return [self._contents(group, names) for group in split], tag
 
     def is_inexact(self, schema: JsonValue) -> bool:
         """Whether a schema has such a union, so that taking it apart makes it look wider."""
@@ -305,21 +337,22 @@ class SchemaDocument:
 
     def _lookup(self, reference: str) -> JsonValue:
         """Find what a reference such as ``#/$defs/City`` leads to, or return ``None``."""
-        if reference == "#":
-            return self.root
-        target = self.root if reference.startswith("#/") else self._named.get(reference)
-        target = self._follow_pointer(reference, target) if target is self.root else target
+        full = self._address(reference)
+        document, _, fragment = full.partition("#")
+        start = self.root if document == self._base else self._named.get(document)
+        target = self._named.get(full)
+        if target is None and (not fragment or fragment.startswith("/")):
+            target = self._follow_pointer(fragment, start)
         # A full address is external, unless it can belong to a definition with an address.
-        is_local = reference.startswith("#") or any(
-            not name.startswith("#") for name in self._named
-        )
+        has_addresses = any(not name.startswith(f"{self._base}#") for name in self._named)
+        is_local = document == self._base or has_addresses
         self.has_loose_ends = self.has_loose_ends or (target is None and is_local)
         return target
 
     @staticmethod
-    def _follow_pointer(reference: str, root: JsonValue) -> JsonValue:
+    def _follow_pointer(pointer: str, root: JsonValue) -> JsonValue:
         target = root
-        for raw in reference[2:].split("/"):
+        for raw in pointer.split("/")[1:]:
             token = unquote(raw).replace("~1", "/").replace("~0", "~")
             if isinstance(target, dict) and token in target:
                 target = target[token]
@@ -442,25 +475,29 @@ def may_share_values(options: list[Contents], tag: JsonValue) -> bool:
     if not any(option.objects or option.values.types for option in options):
         constants = [option.values.constants for option in options]
         return sum(map(len, constants)) > len(frozenset().union(*constants))
-    if sum(len(option.objects) for option in options) ** 2 > _MAX_PAIRS or len(options) > 500:
-        return not _are_tagged(options)
-    return any(
+    if len(options) > _MAX_OPTIONS:
+        return True
+    pairs = [(a, b) for i, a in enumerate(options) for b in options[i + 1 :]]
+    if any(
         first.values.may_share(second.values)
         or (first.objects and second.values.types & {None, "object"})
         or (second.objects and first.values.types & {None, "object"})
-        or any(
-            not _are_distinct(one, other, tag) for one in first.objects for other in second.objects
-        )
-        for i, first in enumerate(options)
-        for second in options[i + 1 :]
+        for first, second in pairs
+    ):
+        return True
+    if sum(len(option.objects) for option in options) ** 2 > _MAX_PAIRS:
+        return not _are_tagged(options)
+    return any(
+        not _are_distinct(one, other, tag)
+        for first, second in pairs
+        for one in first.objects
+        for other in second.objects
     )
 
 
 def _are_tagged(options: list[Contents]) -> bool:
     """Whether all options are objects that one required property with a constant tells apart."""
     objects = [item for option in options for item in option.objects]
-    if any(option.values.types or option.values.constants for option in options) or not objects:
-        return False
     for name in objects[0][1]:
         tags = [properties.get(name) for _, properties in objects]
         constants = [found.constants for found in tags if found is not None and not found.types]

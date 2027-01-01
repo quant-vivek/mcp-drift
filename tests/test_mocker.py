@@ -281,6 +281,16 @@ async def test_unreadable_pattern_never_rejects_what_could_be_valid(
     assert result["isError"] is is_error
 
 
+async def test_default_behind_references_that_multiply_is_looked_up_quickly() -> None:
+    definitions: dict[str, Any] = {
+        f"D{i}": {"allOf": [{"$ref": f"#/$defs/D{i + 1}"}] * 2} for i in range(30)
+    }
+    schema = {**obj("x", x={"$ref": "#/$defs/D0"}), "$defs": {**definitions, "D30": STRING}}
+    started = time.monotonic()
+    assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is True
+    assert time.monotonic() - started < 2
+
+
 async def test_default_behind_a_reference_counts_as_well() -> None:
     schema = {**obj("x", x={"$ref": "#/$defs/D"}), "$defs": {"D": {**STRING, "default": "a"}}}
     assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is False
