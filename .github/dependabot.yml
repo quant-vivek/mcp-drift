@@ -1,0 +1,13 @@
+# Only GitHub Actions. The version ranges of the Python dependencies in pyproject.toml are wide on
+# purpose, so nothing should raise them automatically.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # Covers .github/workflows and the action.yml in the root. Actions are pinned to a commit, and
+    # Dependabot updates the version in the comment behind it as well.
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
