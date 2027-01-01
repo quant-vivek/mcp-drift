@@ -657,6 +657,7 @@ def test_logs_of_the_sdk_show_no_credentials(refusing_address: str, tmp_path: Pa
         cwd=tmp_path,
         capture_output=True,
         encoding="utf-8",
+        errors="replace",  # Windows uses another encoding for a pipe.
         timeout=30,
         check=False,
     )

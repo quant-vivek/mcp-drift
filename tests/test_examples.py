@@ -63,7 +63,8 @@ def test_quickstart_passes_for_the_example(copies: Path) -> None:
     result = _verify_against_mock_of(copies, "weather.drift.json")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASSED  0 breaking, 0 warning" in result.stdout
-    if _sdk.IS_V2:  # Version 1 cannot serve the title of a server, which adds a line.
+    # Version 1 cannot serve the title of a server, which adds a line. Windows gets simpler lines.
+    if _sdk.IS_V2 and sys.platform != "win32":
         assert _without_dates(result.stdout) in _without_dates(README)
 
 

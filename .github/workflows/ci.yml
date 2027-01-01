@@ -210,3 +210,18 @@ jobs:
           test "$DRIFTED" = "failure true"
           grep '"exitCode": 0' "$SAME_REPORT"
           grep '"exitCode": 1' "$DRIFTED_REPORT"
+
+  # The one check that protects the main branch, so that jobs can change without changing that.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test, other-systems, lowest-dependencies, first-version-2, langgraph, build, action]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do test "$result" = success; done
