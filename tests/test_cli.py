@@ -210,8 +210,8 @@ def test_targets_that_make_no_sense(command: str, target: str, message: str) -> 
 
 @pytest.mark.parametrize("command", ["mock", "verify"])
 def test_deeply_nested_contract_file(command: str, tmp_path: Path) -> None:
-    path = tmp_path / "deep.json"
-    path.write_text('{"formatVersion": 1, "x": ' + "[" * 100_000 + "]" * 100_000 + "}")
+    path = _write(tmp_path / "deep.json", tool(inputSchema={"x": "?"}))
+    path.write_text(path.read_text().replace('"?"', "[" * 100_000 + "]" * 100_000))
     arguments = (path,) if command == "mock" else ("-c", path, *SERVER)
     _assert_one_line_error(run(command, *arguments), "nested too deeply")
 
@@ -772,4 +772,7 @@ def test_mock_whose_client_has_gone_away() -> None:
     assert process.stdout is not None
     process.stdout.close()
     _, errors = process.communicate(b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n', timeout=30)
-    assert (process.returncode, errors) == (2, b"")
+    assert process.returncode == 2
+    # Python itself may still mention the closed pipe.
+    assert b"error: " not in errors
+    assert b"Traceback" not in errors
