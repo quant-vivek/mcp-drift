@@ -5,6 +5,11 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+## [0.2.4] - 2027-01-01
+
+A fix for Windows, where the full tests now run as well. Contracts recorded with earlier versions
+still work.
+
 ### Fixed
 
 - On Windows, a server command given as one text, as in the GitHub Action, can contain quoted paths.
@@ -155,7 +160,8 @@ The first release, published as `mcp-drift-check` with the command `mcp-drift`.
 - Support for stdio, Streamable HTTP and SSE, for versions 1 (from 1.24) and 2 of the `mcp` SDK, and
   for Python 3.11 and later.
 
-[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.3...main
+[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.4...main
+[0.2.4]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.4
 [0.2.3]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.3
 [0.2.2]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.2
 [0.2.1]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.1
