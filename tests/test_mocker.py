@@ -246,6 +246,64 @@ async def test_unusable_input_schema_does_not_block_the_tool() -> None:
     assert _sdk._dump(result)["isError"] is False
 
 
+async def test_pattern_from_another_language_disables_only_itself() -> None:
+    name = {**STRING, "pattern": r"^\p{L}+$", "maxLength": 5}
+    closed = {"patternProperties": {r"^\p{L}": STRING}, "additionalProperties": False}
+    declared = tool(inputSchema=obj("name", name=name, tags={"type": "object", **closed}))
+    for arguments, is_error in (
+        ({"name": "Zoë"}, False),
+        ({"name": "Zoë", "tags": {"é": "x"}}, False),
+        ({}, True),
+        ({"name": 3}, True),
+        ({"name": "too long"}, True),
+    ):
+        result = _sdk._dump(await _respond(declared, **arguments))
+        assert result["isError"] is is_error, arguments
+
+
+@pytest.mark.parametrize(
+    ("schema", "value", "is_error"),
+    [
+        ({"oneOf": [{"pattern": r"^\p{L}+$"}, {"pattern": r"^\d+$"}]}, "123", False),
+        ({"oneOf": [{"pattern": r"^\p{L}$"}, {"pattern": r"^\p{N}$"}]}, "1", False),
+        ({"not": {"pattern": r"\p{C}"}}, "abc", False),
+        ({"if": {"pattern": r"\p{L}"}, "then": {"maxLength": 1}}, "123", False),
+        ({"type": "array", "contains": {"pattern": r"\p{L}"}, "maxContains": 1}, ["a", "1"], False),
+        ({"const": {"pattern": r"\p{L}"}}, {"pattern": r"\p{L}"}, False),
+        ({"patternProperties": {r"^\p{L}": STRING}, "additionalProperties": False}, {"é": 3}, True),
+        ({"oneOf": [{"pattern": r"^\p{L}+$"}, {"type": "integer"}]}, None, False),
+    ],
+)
+async def test_unreadable_pattern_never_rejects_what_could_be_valid(
+    schema: dict[str, Any], value: object, is_error: bool
+) -> None:
+    result = _sdk._dump(await _respond(tool(inputSchema=obj("x", x=schema)), x=value))
+    assert result["isError"] is is_error
+
+
+async def test_default_behind_references_that_multiply_is_looked_up_quickly() -> None:
+    definitions: dict[str, Any] = {
+        f"D{i}": {"allOf": [{"$ref": f"#/$defs/D{i + 1}"}] * 2} for i in range(30)
+    }
+    schema = {**obj("x", x={"$ref": "#/$defs/D0"}), "$defs": {**definitions, "D30": STRING}}
+    started = time.monotonic()
+    assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is True
+    assert time.monotonic() - started < 2
+
+
+async def test_default_behind_a_reference_counts_as_well() -> None:
+    schema = {**obj("x", x={"$ref": "#/$defs/D"}), "$defs": {"D": {**STRING, "default": "a"}}}
+    assert _sdk._dump(await _respond(tool(inputSchema=schema)))["isError"] is False
+
+
+async def test_recorded_links_keep_their_exact_address() -> None:
+    link = {"type": "resource_link", "name": "a", "uri": "HTTP://Example.com"}
+    sample = {"tool": "t", "arguments": {}, "response": {"content": [link]}}
+    server = MockServer(contract(tools=[tool()], samples=[sample]))
+    result: Any = _sdk._dump(await server._call_tool({"name": "t", "arguments": {}}))
+    assert result["content"][0]["uri"] == "HTTP://Example.com"
+
+
 async def test_remote_references_are_never_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*_arguments: object, **_options: object) -> None:
         pytest.fail("tried to use the network")

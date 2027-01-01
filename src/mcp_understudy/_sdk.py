@@ -244,7 +244,7 @@ def build_result(method: str, data: JsonObject) -> Any:
     return getattr(_types, _RESULTS[method]).model_validate(data)
 
 
-def build_listing(method: str, data: JsonObject) -> Any:
+def build_unchanged(method: str, data: JsonObject) -> Any:
     """Like ``build_result``, for results whose resource URIs must reach the client unchanged."""
     result = build_result(method, data)
     # Version 1 parses URIs into objects that rewrite them. Its empty result type accepts any

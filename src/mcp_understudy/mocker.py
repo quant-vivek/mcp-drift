@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Final
 
@@ -26,6 +27,7 @@ from starlette.routing import Route
 
 from mcp_understudy import _sdk
 from mcp_understudy._schema import (
+    MAPS,
     Budget,
     SchemaDocument,
     TooComplexError,
@@ -49,6 +51,12 @@ if TYPE_CHECKING:
 
 SYNTHETIC_KEY: Final = "mcp-understudy/synthetic"
 HTTP_PATH: Final = "/mcp"
+
+# Keywords with values that are data, even if they look like a schema.
+_PLAIN_VALUES: Final = frozenset({"enum", "const", "default", "examples"})
+
+# Following references to a default takes a few steps. This stops a hostile schema.
+_MAX_LOOKUP_STEPS: Final = 1_000
 
 _LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -74,11 +82,11 @@ class MockServer:
         self._tools = {tool.name: _MockTool(tool, strict=strict) for tool in contract.tools}
         try:
             self._samples = {
-                sample.key: _sdk.build_result("tools/call", _dump(sample.response))
+                sample.key: _sdk.build_unchanged("tools/call", _dump(sample.response))
                 for sample in contract.samples
             }
             self._listings = {
-                method: _sdk.build_listing(method, {key: [_dump(item) for item in items]})
+                method: _sdk.build_unchanged(method, {key: [_dump(item) for item in items]})
                 for method, key, items in (
                     ("tools/list", "tools", contract.tools),
                     ("resources/list", "resources", contract.resources),
@@ -288,6 +296,19 @@ def _validator(
     It yields nothing if the schema itself cannot be used: a real server with a faulty schema
     still answers calls. Remote references are never fetched, since the mock is for offline use.
     """
+    patterns = {pattern for pattern in _patterns(schema) if not _is_readable(pattern)}
+    if patterns:
+        # Most of these are valid in JavaScript, such as "\\p{L}", so the real server can use them.
+        names = ", ".join(sorted(patterns))
+        logger.warning("not checking patterns that Python cannot read: %s", names)
+        loose = _Loosener(schema, patterns).loosen(schema)
+        schema = loose if isinstance(loose, dict) else {}
+    return _strict_validator(schema, apply_defaults=apply_defaults)
+
+
+def _strict_validator(
+    schema: JsonObject, *, apply_defaults: bool
+) -> Callable[[JsonValue], Iterator[str]]:
     validator_class = validators.validator_for(schema, default=validators.Draft202012Validator)
     try:
         validator_class.check_schema(schema)
@@ -295,7 +316,7 @@ def _validator(
         logger.warning("not validating against an invalid schema: %s", error.message)
         return lambda _value: iter(())
     if apply_defaults and (check := validator_class.VALIDATORS.get("required")) is not None:
-        checks = {"required": _without_defaults(check)}
+        checks = {"required": _without_defaults(check, schema)}
         validator_class = validators.extend(validator_class, checks)  # type: ignore[no-untyped-call]
     validator = validator_class(schema, registry=Registry())
 
@@ -309,11 +330,101 @@ def _validator(
     return problems
 
 
-def _without_defaults(check: Callable[..., Any]) -> Callable[..., Any]:
+def _patterns(value: JsonValue, *, is_map: bool = False, only_names: bool = False) -> Iterator[str]:
+    """Every regular expression in a schema, or only those for the names of properties."""
+    if isinstance(value, list):
+        for item in value:
+            yield from _patterns(item, only_names=only_names)
+    if not isinstance(value, dict):
+        return
+    if not is_map:
+        if isinstance(pattern := value.get("pattern"), str) and not only_names:
+            yield pattern
+        yield from mapping(value, "patternProperties")
+    for key, item in value.items():
+        if is_map or key not in _PLAIN_VALUES:
+            is_inner_map = not is_map and key in MAPS
+            yield from _patterns(item, is_map=is_inner_map, only_names=only_names)
+
+
+class _Loosener:
+    """Makes a schema accept everything that it might accept, whatever its unreadable patterns mean.
+
+    Leaving out a pattern accepts more, but not if it stands where a match makes a value invalid,
+    or is counted. There, the whole keyword is left out.
+    """
+
+    def __init__(self, root: JsonObject, patterns: set[str]) -> None:
+        self._patterns = patterns
+        self._has_unclear_names = any(
+            pattern in patterns for pattern in _patterns(root, only_names=True)
+        )
+
+    def _is_unclear(self, *parts: JsonValue) -> bool:
+        """Whether a part depends on such a pattern, or may do so through another keyword."""
+        through = ["$ref", *(["unevaluatedProperties"] if self._has_unclear_names else [])]
+        return any(
+            any(keyword in json.dumps(part) for keyword in through)
+            or not self._patterns.isdisjoint(_patterns(part))
+            for part in parts
+        )
+
+    def loosen(self, value: JsonValue, *, is_map: bool = False) -> JsonValue:
+        if isinstance(value, list):
+            return [self.loosen(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if is_map:
+            return {name: self.loosen(item) for name, item in value.items()}
+
+        node = dict(value)
+        if node.get("pattern") in self._patterns:
+            del node["pattern"]
+        for group in (("not",), ("if", "then", "else"), ("contains", "minContains", "maxContains")):
+            if group[0] in node and self._is_unclear(node[group[0]]):
+                for keyword in group:
+                    node.pop(keyword, None)
+                node.pop("unevaluatedItems", None)
+        if "oneOf" in node and self._is_unclear(node["oneOf"]):
+            options = node.pop("oneOf")
+            node.setdefault("anyOf", options)
+        if self._has_unclear_names:
+            node.pop("unevaluatedProperties", None)
+        named = mapping(node, "patternProperties")
+        if unclear := [named[pattern] for pattern in named if pattern in self._patterns]:
+            node["patternProperties"] = {
+                pattern: item for pattern, item in named.items() if pattern not in self._patterns
+            }
+            if "additionalProperties" in node:
+                node["additionalProperties"] = {"anyOf": [node["additionalProperties"], *unclear]}
+        return {
+            key: item if key in _PLAIN_VALUES else self.loosen(item, is_map=key in MAPS)
+            for key, item in node.items()
+        }
+
+
+def _is_readable(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+    except (re.error, OverflowError, RecursionError):
+        return False
+    return True
+
+
+def _without_defaults(check: Callable[..., Any], root: JsonObject) -> Callable[..., Any]:
     """The check of the ``required`` keyword, for only those properties that have no default."""
+    budget = Budget(0)
+    document = SchemaDocument(root, budget)
+
+    def is_needed(schema: Any, name: str) -> bool:  # noqa: ANN401
+        budget.refill(_MAX_LOOKUP_STEPS)
+        try:
+            return not has_default(document, schema, name)
+        except (TooComplexError, RecursionError):
+            return True
 
     def required(validator: Any, names: Any, instance: Any, schema: Any) -> Any:  # noqa: ANN401
-        needed = [name for name in names if not has_default(schema, name)]
+        needed = [name for name in names if name in instance or is_needed(schema, name)]
         return check(validator, needed, instance, schema)
 
     return required
