@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
+import shlex
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from base64 import b64encode
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
 import raw_server
+import rude_server
 from helpers import MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract
 from mcp_understudy import _sdk, recorder
 from mcp_understudy.differ import diff_contracts
@@ -29,8 +35,10 @@ from mcp_understudy.recorder import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
+
+RUDE_SERVER_SCRIPT = str(rude_server.__file__)
 
 LOCAL = StdioTarget(sys.executable, (str(SERVER_SCRIPT),))
 RAW = StdioTarget(sys.executable, (str(RAW_SERVER_SCRIPT),))
@@ -96,7 +104,10 @@ async def test_http_and_sse_give_the_same_contract(
     [
         (StdioTarget("no-such-command"), "no-such-command"),
         (StdioTarget(sys.executable, ("-c", "pass")), "[Cc]onnection closed"),
-        (StdioTarget(sys.executable, ("-c", "import time; time.sleep(30)")), "[Tt]imed out"),
+        (
+            StdioTarget(sys.executable, ("-c", "import time; time.sleep(30)")),
+            "timed out: no first answer",
+        ),
         (HttpTarget("http://127.0.0.1:9/mcp"), "http://127.0.0.1:9/mcp"),
     ],
     ids=["missing", "exits", "silent", "refused"],
@@ -178,6 +189,232 @@ async def test_records_the_metadata_of_a_result(tmp_path: Path) -> None:
     save_contract(recorded, path)
     mock = StdioTarget(MCP_UNDERSTUDY, ("mock", "--strict", str(path)))
     assert (await record_contract(mock, calls=calls)).samples == recorded.samples
+
+
+# -- servers started by command ------------------------------------------------------------
+
+
+def _rude(*manners: str) -> StdioTarget:
+    return StdioTarget(sys.executable, (RUDE_SERVER_SCRIPT, *manners))
+
+
+def _printing(text: str, *args: str, env: dict[str, str] | None = None) -> StdioTarget:
+    """A server that only writes a text to stdout. Its command does not show that text."""
+    script = f"import sys; sys.stdout.buffer.write(bytes.fromhex('{text.encode().hex()}'))"
+    return StdioTarget(sys.executable, ("-c", script, *args), env or {})
+
+
+async def test_messages_during_shutdown_do_not_matter() -> None:
+    assert await record_contract(_rude("goodbye")) == await record_contract(RAW)
+
+
+def _wait_until_gone(pid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail("the server is still running")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
+@pytest.mark.parametrize("manners", [["goodbye"], ["hang"], ["goodbye", "hang"]], ids=" ".join)
+async def test_no_process_stays_behind(tmp_path: Path, manners: list[str]) -> None:
+    pid_file = tmp_path / "pid"
+    server = shlex.join([sys.executable, RUDE_SERVER_SCRIPT, *manners, f"pid={pid_file}"])
+    # Like npx, the shell is only the parent of the server.
+    recorded = await record_contract(StdioTarget("sh", ("-c", f"{server}; true")))
+    assert recorded.tools
+    pid = int(pid_file.read_text())
+    _wait_until_gone(pid)
+
+
+async def test_what_was_read_survives_a_failure_to_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = _sdk.connect
+
+    @asynccontextmanager
+    async def failing_to_close(*args: Any, **options: Any) -> AsyncIterator[_sdk.Connection]:
+        async with connect(*args, **options) as connection:
+            yield connection
+        raise OSError("cannot close")
+
+    monkeypatch.setattr(_sdk, "connect", failing_to_close)
+    assert (await record_contract(RAW)).tools
+
+
+async def test_lines_that_are_no_messages_do_not_matter() -> None:
+    assert await record_contract(_rude("banner")) == await record_contract(RAW)
+
+
+async def test_a_failure_shows_what_the_server_wrote() -> None:
+    usage = (
+        "Usage: my-server <command>\r\n\n\t\x1b[1mserver\x1b[0m\x1b[2J  Start\n"
+        + '{"error": "no key"}\n'
+    )
+    with pytest.raises(RecordError) as caught:
+        await record_contract(_printing(usage))
+    _, _, shown = str(caught.value).partition("onnection closed")
+    assert shown.splitlines() == [
+        ". The server wrote this to stdout, which is not MCP:",
+        "  | Usage: my-server <command>",
+        "  |         server\\u001b[2J  Start",
+        '  | {"error": "no key"}',
+    ]
+
+
+async def test_a_failure_shows_only_the_start_of_a_long_output() -> None:
+    with pytest.raises(RecordError) as caught:
+        await record_contract(_printing("x" * 5000 + "\n" + "line\n" * 50))
+    lines = str(caught.value).splitlines()
+    assert len(lines) < 12
+    assert max(map(len, lines)) < 250
+    assert lines[-1] == "  | …"
+
+
+async def test_a_server_that_goes_away_later_shows_what_it_wrote() -> None:
+    script = RAW_SERVER_SCRIPT.read_text().replace(
+        "return _call(", "print('out of memory', flush=True); sys.exit("
+    )
+    with pytest.raises(
+        RecordError,
+        match=r"(?s)onnection closed.*  \| out of memory\n.* stderr at the end:\n  \| echo$",
+    ):
+        await record_contract(
+            StdioTarget(sys.executable, ("-c", script)), calls=[ToolCall(tool="echo")]
+        )
+
+
+async def test_other_errors_do_not_show_what_the_server_wrote() -> None:
+    with pytest.raises(RecordError, match=r"no tool named nope$"):
+        await record_contract(_rude("banner"), calls=[ToolCall(tool="nope")])
+
+
+@pytest.mark.parametrize(
+    ("args", "env"),
+    [
+        (["--api-key", "x-hidden"], {}),
+        (["--api-key", "x-h"], {}),
+        (["--api-key=x-h"], {}),
+        (["API_KEY=x-h"], {}),
+        (["x-hidden-key"], {}),
+        (["--header", "Authorization: Bearer x-hidden-token"], {}),
+        (["postgres://user:x-h@host/db"], {}),
+        (["postgres://user:x%2Dh@host/db"], {}),
+        ([], {"API_KEY": "x-h"}),
+        ([], {"PRIVATE_KEY": "first line\nx-h\nlast line"}),
+    ],
+)
+async def test_credentials_of_a_command_are_hidden(args: list[str], env: dict[str, str]) -> None:
+    hidden = next(
+        part
+        for text in (*args, *env.values())
+        for part in re.split("[ :=@\n]", text.replace("%2D", "-"))
+        if part.startswith("x-h")
+    )
+    with pytest.raises(RecordError) as caught:
+        await record_contract(_printing(f"Error: {hidden} is no valid key\n", *args, env=env))
+    assert str(caught.value).endswith("  | Error: *** is no valid key")
+
+
+def _complaining(text: str, *args: str) -> StdioTarget:
+    """A server that only writes a text to stderr. Its command does not show that text."""
+    script = f"import sys; sys.stderr.buffer.write(bytes.fromhex('{text.encode().hex()}'))"
+    return StdioTarget(sys.executable, ("-c", script, *args))
+
+
+async def test_a_failure_shows_the_end_of_stderr(capfd: pytest.CaptureFixture[str]) -> None:
+    text = "line\n" * 50 + "\x1b[31mError\x1b[0m:\tthe key x-hidden-key\x07 is not valid\n\n"
+    with pytest.raises(RecordError) as caught:
+        await record_contract(_complaining(text, "--api-key", "x-hidden-key"))
+    first, *lines = str(caught.value).splitlines()
+    assert first.endswith("onnection closed. The server wrote this to stderr at the end:")
+    assert lines == ["  | line"] * 19 + ["  | Error:  the key ***\\u0007 is not valid"]
+    assert capfd.readouterr() == ("", "")
+
+
+async def test_a_failure_keeps_the_file_names_in_stderr(tmp_path: Path) -> None:
+    script = tmp_path / "my_server.py"
+    script.write_text("raise ValueError('no key')")
+    with pytest.raises(RecordError) as caught:
+        await record_contract(StdioTarget(sys.executable, (str(script),)))
+    assert f'File "{script}", line 1' in str(caught.value)
+    assert str(caught.value).endswith("  | ValueError: no key")
+
+
+@pytest.mark.parametrize("waits_for", ["start", "tools/list"])
+async def test_stderr_is_passed_on_while_the_server_lets_us_wait(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, waits_for: str
+) -> None:
+    monkeypatch.setattr(_sdk, "_PATIENCE", 0.5)
+    target = _rude("login")
+    if waits_for == "tools/list":
+        login = f"print({rude_server.LOGIN!r}, file=sys.stderr, flush=True)"
+        # The link was there before the first answer, but the login is needed only now.
+        script = RAW_SERVER_SCRIPT.read_text().replace(
+            "return _tools(",
+            "print('Waiting', file=sys.stderr, flush=True); __import__('time').sleep(2)\n"
+            "            return _tools(",
+        )
+        script = script.replace("def main() -> None:", f"{login}\n\ndef main() -> None:")
+        target = StdioTarget(sys.executable, ("-c", script))
+    assert (await record_contract(target)).tools
+    expected = [rude_server.LOGIN, *(["Waiting"] if waits_for == "tools/list" else [])]
+    assert capsys.readouterr().err.splitlines() == expected
+
+
+async def test_what_was_passed_on_is_not_repeated(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_sdk, "_PATIENCE", 0.2)
+    with pytest.raises(RecordError, match=r"--timeout to wait longer$"):
+        await record_contract(
+            _rude("login"), timeout=1, protocol_version=raw_server.HANDSHAKE_VERSION
+        )
+    assert capsys.readouterr().err == f"{rude_server.LOGIN}\n"
+
+
+async def test_a_timeout_says_what_to_do() -> None:
+    silent = StdioTarget(sys.executable, ("-c", "import time; time.sleep(30)", "do-not-show"))
+    with pytest.raises(RecordError) as caught:
+        await record_contract(silent, timeout=0.5)
+    assert str(caught.value).partition(": ")[2] == (
+        "timed out: no first answer from the server within 0.5 seconds. If it was still being "
+        "downloaded, as npx and uvx do on the first run, use --timeout to wait longer"
+    )
+
+
+async def test_a_timeout_of_a_later_answer() -> None:
+    script = RAW_SERVER_SCRIPT.read_text().replace(
+        "return _call(", "__import__('time').sleep(30); return _call("
+    )
+    target = StdioTarget(sys.executable, ("-c", script))
+    with pytest.raises(RecordError) as caught:
+        await record_contract(target, calls=[ToolCall(tool="echo")], timeout=3)
+    assert str(caught.value).partition(": ")[2] == (
+        "calling echo failed: timed out: no answer within 3 seconds. Use --timeout to wait longer"
+    )
+
+
+async def test_a_command_has_more_time_for_its_first_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(recorder, "DEFAULT_TIMEOUT", 0.5)
+    monkeypatch.setattr(recorder, "DEFAULT_START_TIMEOUT", 20.0)
+    slow_start = "import time; time.sleep(2)\n" + RAW_SERVER_SCRIPT.read_text().replace(
+        "from __future__ import annotations", ""
+    )
+    target = StdioTarget(sys.executable, ("-c", slow_start))
+    assert (await record_contract(target)).tools
+    # A time that was asked for applies to everything.
+    with pytest.raises(RecordError, match="no first answer from the server within 1 seconds"):
+        await record_contract(target, timeout=1, protocol_version=raw_server.HANDSHAKE_VERSION)
+    slow_call = slow_start.replace("return _call(", "time.sleep(5); return _call(")
+    with pytest.raises(RecordError, match=r"calling echo failed: .* within 0\.5 seconds"):
+        await record_contract(
+            StdioTarget(sys.executable, ("-c", slow_call)), calls=[ToolCall(tool="echo")]
+        )
 
 
 # -- credentials and HTTP errors ---------------------------------------------------------
@@ -308,6 +545,16 @@ def test_logs_of_the_sdk_show_no_credentials(refusing_address: str, tmp_path: Pa
     _assert_harmless(process.stderr)
     assert "HTTP status 401 (Unauthorized)" in process.stderr
     assert len(process.stderr.splitlines()) == 1
+
+
+async def test_sse_messages_that_are_refused_fail_at_once(refusing_address: str) -> None:
+    target = HttpTarget(_private_url(refusing_address, "stream"), HEADERS, "sse")
+    with _harmless_error(
+        r"HTTP status 401 \(Unauthorized\)\. Use --header to pass valid credentials$"
+    ):
+        # The server would end the stream after five seconds.
+        async with asyncio.timeout(4):
+            await record_contract(target, timeout=60)
 
 
 async def test_answers_that_repeat_credentials_are_cleaned(refusing_address: str) -> None:

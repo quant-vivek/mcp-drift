@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from typer.testing import CliRunner
 
+import rude_server
 from helpers import EXAMPLE, MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract, tool
 from mcp_understudy import (
     Change,
@@ -317,24 +318,26 @@ def test_options_after_the_server_command_are_passed_on_with_a_warning(
         f"sys.argv[1:] = []\nrunpy.run_path({SERVER[1]!r}, run_name='__main__')\n"
     )
     verify = ("verify", "--json", "-c", recorded, sys.executable, script)
-    result = run(*verify, "--strict", "--timeout=5", "--own-option", "value")
+    result = run(*verify, "--strict", "--contract=x", "--own-option", "value")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["failed"] is False
     (line,) = (line for line in result.stderr.splitlines() if line.startswith("warning: "))
-    assert "--strict, --timeout" in line
-    assert "If you meant verify" in line
+    assert "--strict, --contract" in line
+    assert "If that was meant for verify, put it before the server." in line
     assert "own-option" not in line
     passed_on = (tmp_path / "arguments.txt").read_text()
-    assert passed_on == "--strict --timeout=5 --own-option value\n"
+    assert passed_on == "--strict --contract=x --own-option value\n"
 
     result = run("record", sys.executable, script, "--output", "x.json")
     assert result.exit_code == 0, result.output
     assert "warning: --output " in result.stderr
-    assert "If you meant record" in result.stderr
+    assert "If that was meant for record" in result.stderr
 
-    # Neither are options of `verify`, and a quoted command line cannot be misunderstood.
+    # Options of `record`, options that servers often have too, and a quoted command line.
     for target in (
         (sys.executable, script, "--output", "--strictly"),
+        (sys.executable, script, "--transport", "stdio", "--timeout=5", "--header", "a: b"),
+        (sys.executable, script, "-e", "KEY", "-c", "--env", "KEY", "--help", "--version"),
         (f'"{sys.executable}" "{script}" --strict',),
     ):
         result = run("verify", "-c", recorded, *target)
@@ -642,6 +645,33 @@ def test_output_that_the_console_cannot_show(options: tuple[str, ...], tmp_path:
     assert "Traceback" not in process.stderr
     if options == ("verify",):
         assert "\\u5929\\u6c17" in process.stdout
+
+
+@pytest.mark.parametrize("manner", ["banner", "log", "usage"])
+def test_what_a_server_writes_is_shown_only_if_it_fails(tmp_path: Path, manner: str) -> None:
+    server = [sys.executable, rude_server.__file__, manner]
+    process = subprocess.run(
+        [MCP_UNDERSTUDY, "record", "-o", str(tmp_path / "contract.json"), *server],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    if manner != "usage":
+        assert (process.returncode, process.stderr) == (0, "")
+        assert "Recorded raw" in process.stdout
+        return
+    assert process.returncode == 2
+    first, *rest = process.stderr.splitlines()
+    assert first.startswith("error: cannot record command")
+    assert first.endswith("The server wrote this to stdout, which is not MCP:")
+    assert rest == ["  | Usage: rude <command>"]
+
+
+def test_help_explains_the_default_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    text = " ".join(run("record", "--help").output.replace("\u2502", " ").split())
+    assert "60, and 120 for the first answer of a server started by command" in text
 
 
 # -- mock --------------------------------------------------------------------------------
