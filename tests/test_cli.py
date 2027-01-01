@@ -632,7 +632,7 @@ def test_output_that_the_console_cannot_show(options: tuple[str, ...], tmp_path:
     target = () if extra is None else (*extra, sys.executable, "-c", script)
     process = subprocess.run(
         [MCP_UNDERSTUDY, *options, *map(str, target)],
-        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "COLUMNS": "140"},
         capture_output=True,
         encoding="cp1252",
         timeout=30,
