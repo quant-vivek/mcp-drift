@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pydantic import ValidationError
 
 from helpers import EXAMPLE, contract, tool
 from mcp_understudy import Contract, ContractError, load_contract, save_contract
@@ -36,6 +38,20 @@ def test_metadata_of_a_response_is_optional() -> None:
         written = json.loads(original.to_json())["samples"][0]["response"]
         assert written == {"content": [], "isError": False, **response}
         assert Contract.from_json(original.to_json()) == original
+
+
+def test_delay_of_a_sample_is_optional() -> None:
+    plain = {"tool": "t", "arguments": {}, "response": {"content": [], "isError": False}}
+    slow = {**plain, "arguments": {"x": 1}, "delaySeconds": 2.5}
+    loaded = contract(tools=[tool()], samples=[plain, slow])
+    assert [sample.delay_seconds for sample in loaded.samples] == [None, 2.5]
+    assert json.loads(loaded.to_json())["samples"] == [plain, slow]
+
+
+@pytest.mark.parametrize("delay", [-1, math.inf, math.nan, "soon", True])
+def test_delay_has_to_be_a_length_of_time(delay: object) -> None:
+    with pytest.raises(ValidationError, match="delaySeconds"):
+        contract(tools=[tool()], samples=[{"tool": "t", "response": {}, "delaySeconds": delay}])
 
 
 def test_declarations_are_sorted() -> None:

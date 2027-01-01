@@ -213,6 +213,8 @@ class SampleCall(ToolCall):
     """A tool call together with its golden response."""
 
     response: ToolResponse
+    delay_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
+    """How long the mock waits before it answers. Never recorded, only added by hand."""
 
 
 class Contract(_FileSection):

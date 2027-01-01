@@ -5,14 +5,17 @@ from __future__ import annotations
 import itertools
 import json
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from functools import partial
 from http.client import HTTPConnection
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import anyio
 import pytest
 from jsonschema import Draft202012Validator
 
+from conftest import http_mock
 from helpers import EXAMPLE, INTEGER, MCP_UNDERSTUDY, NULL, STRING, contract, obj, tool
 from mcp_understudy import _sdk, diff_contracts, load_contract, save_contract
 from mcp_understudy.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
@@ -67,6 +70,45 @@ async def test_recording_the_mock_over_stdio_gives_the_contract_back() -> None:
 
 async def test_recording_the_mock_over_http_gives_the_contract_back(http_mock_url: str) -> None:
     await _assert_mock_matches_example(HttpTarget(http_mock_url))
+
+
+# -- delays ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def slow_contract(tmp_path: Path) -> Path:
+    """Page one answers at once, page two after a minute, and page three after half a second."""
+    answer = {"tool": "t", "response": {"content": [{"type": "text", "text": "recorded"}]}}
+    samples = [
+        answer,
+        {**answer, "arguments": {"cursor": "2"}, "delaySeconds": 60},
+        {**answer, "arguments": {"cursor": "3"}, "delaySeconds": 0.5},
+    ]
+    path = tmp_path / "slow.json"
+    save_contract(contract(tools=[tool()], samples=samples), path)
+    return path
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_delayed_sample_keeps_only_its_own_caller_waiting(
+    transport: str, slow_contract: Path
+) -> None:
+    async def text(**page: str) -> object:
+        return (await _call(connection, "t", **page))["content"][0]["text"]
+
+    with http_mock(slow_contract) if transport == "http" else nullcontext() as url:
+        async with _client(url=url, path=slow_contract) as connection:
+            async with anyio.create_task_group() as pending:
+                pending.start_soon(partial(text, cursor="2"))
+                started = time.monotonic()
+                assert await text() == "recorded"
+                assert await text(cursor="3") == "recorded"
+                assert 0.4 < time.monotonic() - started < 20
+                pending.cancel_scope.cancel()  # The client gives up on page two.
+            assert await text() == "recorded"
+            stopping = time.monotonic()
+    # A mock that waits for page two would hold up every test suite that uses a long delay.
+    assert time.monotonic() - stopping < 20
 
 
 # -- tool calls --------------------------------------------------------------------------
