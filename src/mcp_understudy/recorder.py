@@ -25,6 +25,7 @@ from mcp_understudy.models import (
     ToolCall,
     ToolResponse,
     describe_validation_error,
+    escape_invisible,
 )
 
 if TYPE_CHECKING:
@@ -35,7 +36,12 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
 DEFAULT_TIMEOUT: Final = 60.0
-"""Seconds to wait for each answer. Starting a server with npx or uvx can mean a download."""
+"""Seconds to wait for each answer."""
+
+DEFAULT_START_TIMEOUT: Final = 120.0
+"""Seconds to wait for the first answer of a command. With npx or uvx, it may download first."""
+
+_MAX_LINE: Final = 200
 
 # A server that never stops handing out cursors would otherwise keep us here forever.
 _MAX_PAGES: Final = 1000
@@ -109,7 +115,7 @@ async def record_contract(
     target: Target,
     *,
     calls: Sequence[ToolCall] = (),
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     protocol_version: str | None = None,
     on_failed_call: Callable[[ToolCall, str], None] | None = None,
 ) -> Contract:
@@ -126,6 +132,9 @@ async def record_contract(
     is an error, unless ``on_failed_call`` is given: it then receives the call and the reason, and
     the call is left out.
 
+    ``timeout`` is the number of seconds to wait for each answer. Without it, that is 60, and 120
+    for the first answer of a server started by command.
+
     Raises:
         RecordError: The server could not be reached, broke the protocol, or has no tool with
             the name used in one of the calls.
@@ -138,12 +147,12 @@ async def record_contract(
 
 
 async def replay_contract(
-    target: Target, baseline: Contract, *, timeout: float = DEFAULT_TIMEOUT
+    target: Target, baseline: Contract, *, timeout: float | None = None
 ) -> tuple[Contract, list[ReplayOutcome]]:
     """Snapshot what a server declares, and execute the sample calls of a contract again.
 
     The calls are really executed, in order. The outcomes are in the order of the samples. A call
-    that fails does not stop the others.
+    that fails does not stop the others. ``timeout`` works as in ``record_contract``.
 
     Raises:
         RecordError: The server could not be reached, went away, or broke the protocol in
@@ -165,28 +174,38 @@ async def replay_contract(
 async def _with_connection(
     purpose: str,
     target: Target,
-    timeout: float,
+    timeout: float | None,
     protocol_version: str | None,
     action: Callable[[_sdk.Connection, _Explain], Awaitable[_T]],
 ) -> _T:
     """Connect, run the action, and turn whatever goes wrong into a ``RecordError``."""
     http_errors = _sdk.HttpErrors()
+    output = _sdk.StrayOutput()
+    each, first = timeout or DEFAULT_TIMEOUT, timeout or _default_start_timeout(target)
 
     def explain(error: BaseException) -> str:
-        return _explain(error, target, http_errors)
+        if _sdk.is_timeout(error):
+            text = _explain_timeout(target, each if is_connected else first, is_connected)
+        else:
+            text = str(error) or type(error).__name__
+        return _explain(error, text, target, http_errors)
 
     handshake_only = protocol_version is not None and _sdk.starts_with_handshake(protocol_version)
     is_connected = False
+    results: list[_T] = []
     try:
         async with _sdk.connect(
-            _transport(target, timeout, http_errors),
-            timeout=timeout,
+            _transport(target, each, http_errors, output),
+            timeout=each,
+            start_timeout=first,
             client_version=version("mcp-understudy"),
             handshake_only=handshake_only,
         ) as connection:
             is_connected = True
-            return await action(connection, explain)
+            results.append(await action(connection, explain))
     except Exception as error:
+        if results:
+            return results[0]  # Only closing the connection failed, and there is no more to read.
         cause = _root_cause(error)
         if handshake_only and not is_connected and _sdk.is_handshake_refused(cause):
             # The server has dropped the older protocol since. Compare over what it speaks now.
@@ -197,13 +216,48 @@ async def _with_connection(
             detail = f"unexpected answer from the server:\n{describe_validation_error(cause)}"
         else:
             detail = explain(cause)
+        if isinstance(target, StdioTarget) and (not is_connected or _is_gone(cause)):
+            detail += _describe_output(output, target)
         # The errors behind this one often have the whole URL in them, and a traceback shows them.
         origin = None if isinstance(target, HttpTarget) else error
         raise RecordError(f"cannot {purpose} {target}: {detail}") from origin
+    return results[0]
 
 
-def _explain(error: BaseException, target: Target, http_errors: _sdk.HttpErrors) -> str:
-    text = str(error) or type(error).__name__
+def _default_start_timeout(target: Target) -> float:
+    return DEFAULT_START_TIMEOUT if isinstance(target, StdioTarget) else DEFAULT_TIMEOUT
+
+
+def _is_gone(error: BaseException) -> bool:
+    """Whether the reason for an error is that the server went away."""
+    return any(_sdk.is_connection_closed(item) for item in (error, error.__cause__) if item)
+
+
+def _describe_output(output: _sdk.StrayOutput, target: StdioTarget) -> str:
+    """Show what a server wrote instead of messages, which often says why it failed."""
+    if not output.lines:
+        return ""
+    lines = []
+    for raw in output.lines:
+        line = escape_invisible(_hide_credentials(raw, target).rstrip().expandtabs())
+        lines.append(line if len(line) <= _MAX_LINE else f"{line[:_MAX_LINE]}…")
+    if output.has_more:
+        lines.append("…")
+    return "\n  > ".join((". The server wrote this to stdout, which is not MCP:", *lines))
+
+
+def _explain_timeout(target: Target, seconds: float, is_connected: bool) -> str:
+    if is_connected:
+        return f"timed out: no answer within {seconds:g} seconds. Use --timeout to wait longer"
+    text = f"timed out: no first answer from the server within {seconds:g} seconds. "
+    if isinstance(target, StdioTarget):
+        text += "If it was still being downloaded, as npx and uvx do on the first run, use"
+    else:
+        text += "Use"
+    return f"{text} --timeout to wait longer"
+
+
+def _explain(error: BaseException, text: str, target: Target, http_errors: _sdk.HttpErrors) -> str:
     if isinstance(target, StdioTarget):
         return text
     text = _hide_credentials(text, target)
@@ -220,7 +274,7 @@ def _explain(error: BaseException, target: Target, http_errors: _sdk.HttpErrors)
     return reason
 
 
-def _hide_credentials(text: str, target: HttpTarget) -> str:
+def _hide_credentials(text: str, target: Target) -> str:
     """Cut out what may be a credential, both of the target and in any other URL."""
     # The longest first, because one can be part of another.
     for value in sorted(_credentials(target), key=lambda item: (-len(item), item)):
@@ -231,8 +285,41 @@ def _hide_credentials(text: str, target: HttpTarget) -> str:
     return re.sub(r"(?i)https?://[^\s'\"<>]+", lambda match: _without_credentials(match[0]), text)
 
 
-def _credentials(target: HttpTarget) -> set[str]:
+def _credentials(target: Target) -> set[str]:
     """Everything in a target that may be a credential, in each form that a message can have."""
+    if isinstance(target, StdioTarget):
+        found = _credentials_of_command(target)
+    else:
+        found = _credentials_of_url(target)
+    found |= {form(value) for value in found for form in (unquote, unquote_plus)}
+    found |= {quote(value, safe=safe) for value in found for safe in ("", "!$&'()*+,;=:@/?")}
+    return {value.strip() for value in found} - {""}
+
+
+def _credentials_of_command(target: StdioTarget) -> set[str]:
+    found = {line for value in target.env.values() for line in value.splitlines()}
+    follows_option = False
+    for word in target.args:
+        name, _, value = word.partition("=")
+        if value and re.fullmatch(r"[\w-]+", name):  # Like --name=value or NAME=value.
+            found.add(value)
+        elif word.startswith("-"):
+            follows_option = True
+            continue
+        else:
+            value = word
+            if follows_option:
+                found.add(word)
+        follows_option = False
+        # Shorter ones are more likely to be words, like "server" or "stdio".
+        parts = (value, *re.split(r"[\s:=@?&]+", value))
+        found |= {part for part in parts if len(part) >= _MIN_HIDDEN_ANYWHERE}
+        if user_info := re.search("://([^/]*)@", value):
+            found |= {user_info[1], *user_info[1].split(":", 1)}
+    return found
+
+
+def _credentials_of_url(target: HttpTarget) -> set[str]:
     found: set[str] = set()
     for name, value in target.headers.items():
         scheme, _, rest = value.partition(" ")
@@ -253,9 +340,7 @@ def _credentials(target: HttpTarget) -> set[str]:
             found.add(value if value.strip("=") else name)
         # Shorter ones are more likely to be words, like "api" or "weather".
         found |= {part for part in parts.path.split("/") if len(part) >= _MIN_HIDDEN_ANYWHERE}
-    found |= {form(value) for value in found for form in (unquote, unquote_plus)}
-    found |= {quote(value, safe=safe) for value in found for safe in ("", "!$&'()*+,;=:@/?")}
-    return {value.strip() for value in found} - {""}
+    return found
 
 
 def _decode_basic(value: str) -> set[str]:
@@ -313,9 +398,13 @@ _SeedLoader.yaml_implicit_resolvers = {
 }
 
 
-def _transport(target: Target, timeout: float, errors: _sdk.HttpErrors) -> _sdk.Transport:
+def _transport(
+    target: Target, timeout: float, errors: _sdk.HttpErrors, output: _sdk.StrayOutput
+) -> _sdk.Transport:
     if isinstance(target, StdioTarget):
-        return _sdk.stdio_transport(target.command, list(target.args), target.env, target.cwd)
+        return _sdk.stdio_transport(
+            target.command, list(target.args), target.env, target.cwd, output
+        )
     if split_url(target.url) is None:
         raise RecordError("the URL is not valid")
     _check_headers(target.headers)

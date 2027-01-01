@@ -44,6 +44,7 @@ from mcp_understudy.models import (
     save_contract,
 )
 from mcp_understudy.recorder import (
+    DEFAULT_START_TIMEOUT,
     DEFAULT_TIMEOUT,
     HttpTarget,
     RecordError,
@@ -214,7 +215,14 @@ TransportOption = Annotated[
     ),
 ]
 TimeoutOption = Annotated[
-    float, typer.Option("--timeout", min=0.1, help="Seconds to wait for each answer.")
+    float | None,
+    typer.Option(
+        "--timeout",
+        min=0.1,
+        help="Seconds to wait for each answer.",
+        show_default=f"{DEFAULT_TIMEOUT:g}, and {DEFAULT_START_TIMEOUT:g} for the first answer of "
+        "a server started by command",
+    ),
 ]
 
 
@@ -254,7 +262,7 @@ def record(
     env: EnvOption = None,
     header: HeaderOption = None,
     transport: TransportOption = ClientTransport.AUTO,
-    timeout: TimeoutOption = DEFAULT_TIMEOUT,
+    timeout: TimeoutOption = None,
 ) -> None:
     """Snapshot a live MCP server into a contract file.
 
@@ -330,7 +338,7 @@ def verify(
     env: EnvOption = None,
     header: HeaderOption = None,
     transport: TransportOption = ClientTransport.AUTO,
-    timeout: TimeoutOption = DEFAULT_TIMEOUT,
+    timeout: TimeoutOption = None,
 ) -> None:
     """Compare a live MCP server with a contract file. Exits with 1 if it has drifted."""
     if target[0].endswith(".json") and shutil.which(target[0]) is None and _is_file(target[0]):

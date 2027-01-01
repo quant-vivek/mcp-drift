@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from typer.testing import CliRunner
 
+import rude_server
 from helpers import EXAMPLE, MCP_UNDERSTUDY, RAW_SERVER_SCRIPT, SERVER_SCRIPT, contract, tool
 from mcp_understudy import (
     Change,
@@ -642,6 +643,33 @@ def test_output_that_the_console_cannot_show(options: tuple[str, ...], tmp_path:
     assert "Traceback" not in process.stderr
     if options == ("verify",):
         assert "\\u5929\\u6c17" in process.stdout
+
+
+@pytest.mark.parametrize("manner", ["banner", "usage"])
+def test_lines_that_are_no_messages_give_no_tracebacks(tmp_path: Path, manner: str) -> None:
+    server = [sys.executable, rude_server.__file__, manner]
+    process = subprocess.run(
+        [MCP_UNDERSTUDY, "record", "-o", str(tmp_path / "contract.json"), *server],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    if manner == "banner":
+        assert (process.returncode, process.stderr) == (0, "")
+        assert "Recorded raw" in process.stdout
+        return
+    assert process.returncode == 2
+    first, *rest = process.stderr.splitlines()
+    assert first.startswith("error: cannot record command")
+    assert first.endswith("The server wrote this to stdout, which is not MCP:")
+    assert rest == ["  > Usage: rude <command>"]
+
+
+def test_help_explains_the_default_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    text = " ".join(run("record", "--help").output.replace("\u2502", " ").split())
+    assert "60, and 120 for the first answer of a server started by command" in text
 
 
 # -- mock --------------------------------------------------------------------------------

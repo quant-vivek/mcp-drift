@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
-from pydantic import AnyUrl, BaseModel, ConfigDict
+import anyio
+from pydantic import AnyUrl, BaseModel, ConfigDict, ValidationError
 
 if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
@@ -40,8 +42,10 @@ SERVER_INFO_KEY: Final = "io.modelcontextprotocol/serverInfo"
 
 # What the SDK says when all it knows is an HTTP status, which it does not mention.
 _STAND_INS_FOR_STATUS: Final = frozenset(
-    {"Server returned an error response", "Not Found", "Session terminated"}
+    {"Server returned an error response", "Not Found", "Session terminated", "Connection closed"}
 )
+
+_MAX_STRAY_LINES: Final = 8
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
@@ -68,17 +72,25 @@ def protocol_error(code: int, message: str) -> Exception:
     return ProtocolError(_types.ErrorData(code=code, message=message))
 
 
-def error_code(error: Exception) -> int | None:
+def error_code(error: BaseException) -> int | None:
     code = getattr(getattr(error, "error", None), "code", None)
     return code if isinstance(code, int) else None
 
 
-def is_connection_closed(error: Exception) -> bool:
+def is_connection_closed(error: BaseException) -> bool:
     """Whether the SDK raised this because the server is gone, and not because it answered.
 
     The code alone does not tell, since servers may use it for errors of their own.
     """
     return error_code(error) == -32000 and str(error) == "Connection closed"
+
+
+def is_timeout(error: BaseException) -> bool:
+    """Whether the SDK raised this because an answer took too long."""
+    text = str(error)
+    if IS_V2:
+        return error_code(error) == -32001 and bool(re.fullmatch("Request .* timed out", text))
+    return error_code(error) == 408 and text.startswith("Timed out while waiting for response")
 
 
 def starts_with_handshake(protocol_version: str) -> bool:
@@ -113,6 +125,8 @@ Transport: TypeAlias = AbstractAsyncContextManager[Any]
 class HttpErrors:
     """Keeps the HTTP status of a refused request, which the SDK often does not pass on."""
 
+    refused: anyio.Event = field(default_factory=anyio.Event, init=False)
+    """Set once the server has refused a request."""
     _status: int | None = field(default=None, init=False)
 
     def watch(self, client: Any) -> Any:
@@ -134,6 +148,8 @@ class HttpErrors:
     async def _on_response(self, response: Any) -> None:
         if await _expects_answer(response.request):
             self._status = response.status_code
+            if response.status_code >= 400:
+                self.refused.set()
 
 
 async def _expects_answer(request: Any) -> bool:
@@ -151,6 +167,27 @@ async def _expects_answer(request: Any) -> bool:
 def says_only_status(error: BaseException) -> bool:
     """Whether an error has nothing to say beyond the HTTP status behind it."""
     return hasattr(error, "response") or str(error) in _STAND_INS_FOR_STATUS
+
+
+@dataclass(slots=True)
+class StrayOutput:
+    """Keeps the first lines that a server wrote to stdout although they are not messages."""
+
+    lines: list[str] = field(default_factory=list, init=False)
+    has_more: bool = field(default=False, init=False)
+
+    def add(self, error: Exception) -> None:
+        """Take the line out of the error that the SDK made of it."""
+        if not isinstance(error, ValidationError):
+            return
+        value = error.errors()[0]["input"]
+        line = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if not line.strip():
+            return
+        if len(self.lines) < _MAX_STRAY_LINES:
+            self.lines.append(line)
+        else:
+            self.has_more = True
 
 
 class _RawResult(BaseModel):
@@ -172,13 +209,17 @@ class Connection:
     capabilities: JsonObject
     instructions: str | None
     protocol_version: str | None
+    timeout: float
 
     async def request(self, method: str, params: JsonObject | None = None) -> JsonObject:
         """Send a request and return the server's result exactly as it was sent."""
         request = getattr(_types, _REQUESTS[method]).model_validate(
             {"method": method, "params": params}
         )
-        result = await self.session.send_request(request, _RawResult)
+        timeout = self.timeout if IS_V2 else timedelta(seconds=self.timeout)
+        result = await self.session.send_request(
+            request, _RawResult, request_read_timeout_seconds=timeout
+        )
         return dict(result.model_extra or {})
 
     async def list_tools_for_calling(self) -> None:
@@ -198,14 +239,64 @@ class Connection:
             cursor = listing.next_cursor
 
 
-def stdio_transport(
-    command: str, args: list[str], env: Mapping[str, str], cwd: str | None
-) -> Transport:
+@asynccontextmanager
+async def stdio_transport(
+    command: str,
+    args: list[str],
+    env: Mapping[str, str],
+    cwd: str | None,
+    output: StrayOutput | None = None,
+) -> AsyncIterator[Any]:
     """Start a server as a subprocess. ``env`` is added to a minimal default environment."""
     stdio: Any = import_module("mcp.client.stdio")
-    parameters = stdio.StdioServerParameters(command=command, args=args, env=dict(env), cwd=cwd)
-    transport: Transport = stdio.stdio_client(parameters)
-    return transport
+    # Version 1 would end the connection at the first byte that is not UTF-8. Version 2 does not.
+    options = {} if IS_V2 else {"encoding_error_handler": "replace"}
+    parameters = stdio.StdioServerParameters(
+        command=command, args=args, env=dict(env), cwd=cwd, **options
+    )
+    with _without_default_logging():
+        async with _relay(stdio.stdio_client(parameters), output or StrayOutput()) as streams:
+            yield streams
+
+
+@asynccontextmanager
+async def _relay(
+    transport: Transport, output: StrayOutput | None = None, end: anyio.Event | None = None
+) -> AsyncIterator[Any]:
+    """Stand between a transport and the session, and read until the transport has closed.
+
+    The session stops reading earlier. If the server still sends something then, version 1 of
+    the SDK fails, and leaves processes behind.
+
+    Args:
+        transport: What to connect to.
+        output: Takes what is not a message. Without it, the session gets that too.
+        end: Ends the session when set, as if the server had closed the connection.
+    """
+    send, receive = anyio.create_memory_object_stream[Any](0)
+
+    async def pass_on(source: Any) -> None:
+        async with source, send:
+            with suppress(anyio.ClosedResourceError):  # The transport has closed.
+                async for message in source:
+                    if output is not None and isinstance(message, Exception):
+                        output.add(message)
+                        continue
+                    with suppress(anyio.BrokenResourceError):  # The session has ended.
+                        await send.send(message)
+
+    async def wait_for(event: anyio.Event) -> None:
+        await event.wait()
+        await send.aclose()
+
+    async with send, receive, anyio.create_task_group() as tasks:
+        async with transport as (read, write):
+            # Version 1 closes its own end while it may still have messages to deliver to it.
+            tasks.start_soon(pass_on, read if IS_V2 else read.clone())
+            if end is not None:
+                tasks.start_soon(wait_for, end)
+            yield receive, write
+        tasks.cancel_scope.cancel()
 
 
 @asynccontextmanager
@@ -227,7 +318,8 @@ async def sse_transport(
         httpx_client_factory=create_client,
     )
     with _without_default_logging():
-        async with transport as streams:
+        # The SDK sends nothing more after a refusal, but would go on waiting for an answer.
+        async with _relay(transport, end=errors.refused) as streams:
             yield streams
 
 
@@ -268,20 +360,28 @@ def _without_default_logging() -> Iterator[None]:
 
 @asynccontextmanager
 async def connect(
-    transport: Transport, *, timeout: float, client_version: str, handshake_only: bool = False
+    transport: Transport,
+    *,
+    timeout: float,
+    client_version: str,
+    handshake_only: bool = False,
+    start_timeout: float | None = None,
 ) -> AsyncIterator[Connection]:
     """Open a session over a transport and agree on a protocol version.
 
     That is the newest one both sides know, or with ``handshake_only`` the newest of those that
     begin with ``initialize``. Version 1 of the SDK knows no others.
+
+    ``timeout`` is for each answer, and ``start_timeout`` for the first one if that differs.
     """
+    start_timeout = start_timeout or timeout
     client_info = _types.Implementation(name="mcp-understudy", version=client_version)
     if IS_V2:
         client_class: Any = import_module("mcp").Client
         async with client_class(
             transport,
             mode="legacy" if handshake_only else "auto",
-            read_timeout_seconds=timeout,
+            read_timeout_seconds=start_timeout,
             client_info=client_info,
             validate_tool_results=False,
             cache=None,
@@ -293,6 +393,7 @@ async def connect(
                 capabilities=_dump(session.server_capabilities),
                 instructions=session.instructions,
                 protocol_version=session.protocol_version,
+                timeout=timeout,
             )
         return
 
@@ -302,7 +403,7 @@ async def connect(
         session_class(
             streams[0],
             streams[1],
-            read_timeout_seconds=timedelta(seconds=timeout),
+            read_timeout_seconds=timedelta(seconds=start_timeout),
             client_info=client_info,
         ) as session,
     ):
@@ -313,6 +414,7 @@ async def connect(
             capabilities=_dump(handshake.capabilities),
             instructions=handshake.instructions,
             protocol_version=str(handshake.protocolVersion),
+            timeout=timeout,
         )
 
 
