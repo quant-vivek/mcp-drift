@@ -142,7 +142,9 @@ async def record_contract(
     async def record(connection: _sdk.Connection, explain: _Explain) -> Contract:
         return await _record(connection, calls, on_failed_call, explain)
 
-    return await _with_connection("record", target, timeout, protocol_version, record)
+    return await _with_connection(
+        "record", target, timeout, _needs_handshake(protocol_version), record
+    )
 
 
 async def replay_contract(
@@ -166,16 +168,21 @@ async def replay_contract(
         return current, await _replay(connection, baseline.samples, tools, explain)
 
     return await _with_connection(
-        "check", target, timeout, baseline.server.protocol_version, replay
+        "check", target, timeout, _needs_handshake(baseline.server.protocol_version), replay
     )
+
+
+def _needs_handshake(protocol_version: str | None) -> bool:
+    return protocol_version is not None and _sdk.starts_with_handshake(protocol_version)
 
 
 async def _with_connection(
     purpose: str,
     target: Target,
     timeout: float | None,
-    protocol_version: str | None,
+    handshake_only: bool,
     action: Callable[[_sdk.Connection, _Explain], Awaitable[_T]],
+    is_second_try: bool = False,
 ) -> _T:
     """Connect, run the action, and turn whatever goes wrong into a ``RecordError``."""
     http_errors = _sdk.HttpErrors()
@@ -189,7 +196,6 @@ async def _with_connection(
             text = str(error) or type(error).__name__
         return _explain(error, text, target, http_errors)
 
-    handshake_only = protocol_version is not None and _sdk.starts_with_handshake(protocol_version)
     is_connected = False
     results: list[_T] = []
     try:
@@ -206,9 +212,21 @@ async def _with_connection(
         if results:
             return results[0]  # Only closing the connection failed, and there is no more to read.
         cause = _root_cause(error)
-        if handshake_only and not is_connected and _sdk.is_handshake_refused(cause):
+        if handshake_only:
             # The server has dropped the older protocol since. Compare over what it speaks now.
-            return await _with_connection(purpose, target, timeout, None, action)
+            try_other = _sdk.is_handshake_refused(cause)
+        else:
+            # Version 2 of the SDK first sends a request that some older servers do not survive.
+            try_other = (
+                _sdk.IS_V2
+                and _sdk.is_connection_closed(cause)
+                and not output.has_answered
+                and http_errors.status(cause) is None
+            )
+        if try_other and not is_connected and not is_second_try:
+            return await _with_connection(
+                purpose, target, timeout, not handshake_only, action, is_second_try=True
+            )
         if isinstance(cause, RecordError):
             detail = str(cause)
         elif isinstance(cause, ValidationError):
