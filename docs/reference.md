@@ -129,18 +129,22 @@ The mock logs delayed calls to stderr. Here a client gave up on page two without
 the late reply was sent while the call for page three was waiting:
 
 ```text
-mcp-understudy: tool list_orders: waiting 3s before answering {"cursor": "page-2"}
-mcp-understudy: tool list_orders: waiting 4s before answering {"cursor": "page-3"}
-mcp-understudy: tool list_orders: answering {"cursor": "page-2"} after 3s
-mcp-understudy: tool list_orders: answering {"cursor": "page-3"} after 4s
+mcp-understudy: tool list_orders, request 1: waiting 3s before answering {"cursor": "page-2"}
+mcp-understudy: tool list_orders, request 2: waiting 4s before answering {"cursor": "page-3"}
+mcp-understudy: tool list_orders, request 1: answering {"cursor": "page-2"} after 3s
+mcp-understudy: tool list_orders, request 2: answering {"cursor": "page-3"} after 4s
 ```
 
 Many clients cancel a call when they give up on it, as version 2 of the Python SDK does. The mock then
 never sends the late reply, and logs this in place of the third line:
 
 ```text
-mcp-understudy: tool list_orders: not answering {"cursor": "page-2"}, cancelled or disconnected
+mcp-understudy: tool list_orders, request 1: not answering {"cursor": "page-2"}, cancelled or disconnected
 ```
+
+After `request` comes the JSON-RPC id that the client gave to the call, so you can tell calls
+with the same arguments apart. Each connection counts for itself, so two clients can use the same id.
+The first call is not always request 1, so take the id from the line that says the call is waiting.
 
 ## Verify
 
