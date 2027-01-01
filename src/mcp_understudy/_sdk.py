@@ -7,11 +7,11 @@ and typed as ``Any``, because no single set of annotations describes both versio
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
@@ -331,7 +331,9 @@ Handler: TypeAlias = Callable[["JsonObject"], Awaitable[Any]]
 """Takes a request's params and returns what ``build_result`` or ``build_unchanged`` built."""
 
 # What a handler of version 2 wants to send as it is, in the request being answered.
-_unchanged: ContextVar[list[dict[str, Any]] | None] = ContextVar("unchanged", default=None)
+_unchanged: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "unchanged", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
