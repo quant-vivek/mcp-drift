@@ -772,7 +772,4 @@ def test_mock_whose_client_has_gone_away() -> None:
     assert process.stdout is not None
     process.stdout.close()
     _, errors = process.communicate(b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n', timeout=30)
-    assert process.returncode == 2
-    # Python itself may still mention the closed pipe.
-    assert b"error: " not in errors
-    assert b"Traceback" not in errors
+    assert (process.returncode, errors) == (2, b"")

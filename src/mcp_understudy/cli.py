@@ -96,9 +96,7 @@ class _Commands(TyperGroup):
             if hasattr(error, "exit_code"):  # The exceptions that Typer handles.
                 raise
             if _is_closed_pipe(error):
-                # Nobody reads the output any more. Python would try to write the rest on exit.
-                with suppress(OSError):
-                    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                _give_up_output()
                 raise typer.Exit(EXIT_ERROR) from None
             # Without the text of the error, which could hold a credential.
             _fail(
@@ -111,6 +109,22 @@ def _is_closed_pipe(error: Exception) -> bool:
     if isinstance(error, ExceptionGroup):
         return error.subgroup(BrokenPipeError) is not None
     return isinstance(error, BrokenPipeError)
+
+
+def _give_up_output() -> None:
+    """Keep Python from writing the rest of the output on exit, and from reporting that it cannot.
+
+    The MCP SDK writes to a copy of stdout that is out of reach here, hence the hook.
+    """
+    with suppress(OSError):
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    report = sys.unraisablehook
+
+    def report_others(problem: sys.UnraisableHookArgs) -> None:
+        if not isinstance(problem.exc_value, BrokenPipeError):
+            report(problem)
+
+    sys.unraisablehook = report_others
 
 
 def _last_place(error: Exception) -> str:
