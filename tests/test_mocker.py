@@ -399,6 +399,52 @@ def test_synthesize(schema: dict[str, Any], expected: object) -> None:
     assert synthesize(schema) == expected
 
 
+NULLABLE: dict[str, Any] = {"type": ["string", "null"]}
+EITHER = {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]}
+NO_ERROR = {
+    "if": {"properties": {"failed": {"const": False}}},
+    "then": {"properties": {"error": NULL}},
+}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({**obj(a=STRING, b=STRING), **EITHER}, {"a": "mock"}),
+        (obj("a", a=STRING, b={**STRING, "pattern": "^z+$"}), {"a": "mock"}),
+        (
+            {**obj("failed", "error", failed={"type": "boolean"}, error=NULLABLE), **NO_ERROR},
+            {"failed": False, "error": None},
+        ),
+        (
+            {
+                **obj("failed", "error", failed={"type": "boolean"}, error=NULLABLE, a=STRING),
+                **NO_ERROR,
+                "not": {"required": ["a"]},
+            },
+            {"failed": False, "error": None},
+        ),
+    ],
+    ids=["one-of-two", "optional-pattern", "null-if-not-failed", "both"],
+)
+def test_synthesize_tries_again_with_less(schema: dict[str, Any], expected: object) -> None:
+    assert synthesize(schema) == expected
+
+
+def test_synthesize_prefers_a_full_answer() -> None:
+    assert synthesize(obj(a=STRING, b=NULLABLE)) == {"a": "mock", "b": "mock"}
+
+
+def test_all_attempts_to_synthesize_share_one_limit() -> None:
+    def schema(size: int) -> dict[str, Any]:
+        names = [f"p{number}" for number in range(size)]
+        return {**obj(*names, **dict.fromkeys([*names, "a", "b"], STRING)), **EITHER}
+
+    assert "b" not in str(synthesize(schema(10)))
+    with pytest.raises(SynthesisError, match="valid under each of"):
+        synthesize(schema(2600))  # Enough steps for one attempt, but not for two.
+
+
 def test_synthesize_ends_recursive_schemas() -> None:
     this = {"$ref": "#/$defs/Node"}
     children = {"type": "array", "items": this}
