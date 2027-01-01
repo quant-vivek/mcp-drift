@@ -5,6 +5,41 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-01
+
+Fixes for what a test against 122 public servers found. Contracts recorded with earlier versions
+still work.
+
+### Fixed
+
+- With version 1 of the SDK, a finished recording is no longer lost when the server writes something
+  while it shuts down. Such a server also no longer keeps running behind `npx`.
+- `mcp-understudy` works with versions 2.0 to 2.3 of the SDK. Before, it needed 2.4.
+- With version 2 of the SDK, servers built on `mcp` before 1.9.4 can be recorded. A server started by
+  command that stops before it has answered anything is started a second time for this.
+- False alarms from schemas that zod 4 writes: the limits of ±(2^53 - 1) on every integer, and
+  `propertyNames` that only asks for strings.
+- The mock makes up responses for more output schemas, such as those that want exactly one of several
+  properties. Tools that got a made-up response before get the same one.
+- With version 2 of the SDK, the mock no longer drops fields that the SDK does not know, such as
+  custom `annotations`.
+- Text that a server prints to stdout no longer shows up as a Python traceback. If the connection
+  fails, the error shows that text, with what may be a credential replaced by `***`.
+- `record` and `verify` fail at once, and not after the timeout, if an SSE server refuses the
+  messages, for example with 401.
+- When "any value" becomes a union, the message names all of its types.
+
+### Changed
+
+- What a server writes to stderr is shown only if it fails or does not answer for three seconds.
+  Programs that use `record_contract` or `replay_contract` no longer get it directly either.
+- A timeout says what was waited for, that a first download can be the reason, and names `--timeout`.
+  Without `--timeout`, a server started by command has 120 seconds for its first answer, not 60.
+- The table of `verify` and the summary of the GitHub Action show equal changes of several tools as
+  one row. `--json`, the counts and the exit codes are as before.
+- The warning about options after the server command appears only for those that few servers have
+  themselves, such as `--strict`.
+
 ## [0.2.2] - 2027-01-01
 
 Fixes from two reviews, and documentation that works for a first-time reader. `verify` can now fail
@@ -115,7 +150,8 @@ The first release, published as `mcp-drift-check` with the command `mcp-drift`.
 - Support for stdio, Streamable HTTP and SSE, for versions 1 (from 1.24) and 2 of the `mcp` SDK, and
   for Python 3.11 and later.
 
-[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.2...main
+[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.3...main
+[0.2.3]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.3
 [0.2.2]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.2
 [0.2.1]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.1
 [mcp-drift-check 0.1.1]: https://github.com/quant-vivek/mcp-understudy/releases/tag/mcp-drift-check-v0.1.1
