@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 import re
 import shlex
 import subprocess
@@ -172,6 +173,67 @@ async def test_uses_the_newest_protocol_if_the_server_gave_up_the_older_one() ->
     target = StdioTarget(RAW.command, RAW.args, env={"ONLY_NEW": "1"})
     recorded = await record_contract(target, protocol_version="2025-11-25")
     assert (recorded.server.protocol_version, _tool_names(recorded)) == ("2026-07-28", {"new_only"})
+
+
+DISCOVER = 'return {"supportedVersions"'
+INITIALIZE = 'case "initialize" if ONLY_NEW:'
+
+
+def _counting_starts(tmp_path: Path, old: str = "", new: str = "") -> StdioTarget:
+    """The raw server with a change, which adds a line to a file whenever it is started."""
+    script = RAW_SERVER_SCRIPT.read_text()
+    assert old in script
+    script = script.replace(old, new) if old else new
+    path = tmp_path / "server.py"
+    path.write_text(f"{script}\n".replace("import sys\n", f"import sys\n{COUNT}\n", 1))
+    return StdioTarget(sys.executable, (str(path),), cwd=str(tmp_path))
+
+
+COUNT = "open('starts', 'a').write('started\\n')"
+
+
+def _starts(tmp_path: Path) -> int:
+    return len((tmp_path / "starts").read_text().splitlines())
+
+
+async def test_a_server_that_dies_of_the_newest_protocol(tmp_path: Path) -> None:
+    # As those do that are built on version 1 of the SDK before 1.9.4.
+    target = _counting_starts(tmp_path, DISCOVER, f"sys.exit('unknown method'); {DISCOVER}")
+    recorded = await record_contract(target, calls=[ToolCall(tool="echo")])
+    assert (recorded.server.protocol_version, _tool_names(recorded)) == ("2025-06-18", {"old_only"})
+    assert _starts(tmp_path) == (2 if _sdk.IS_V2 else 1)
+    # The contract says which protocol to use, so that checking it takes only one start.
+    current, _ = await replay_contract(target, recorded)
+    assert current.tools == recorded.tools
+    assert _starts(tmp_path) == (3 if _sdk.IS_V2 else 2)
+
+
+async def test_a_broken_server_is_started_twice_at_most(tmp_path: Path) -> None:
+    target = _counting_starts(tmp_path, new="import sys\nsys.exit('no key')")
+    with pytest.raises(RecordError, match=r"(?s)onnection closed.*  \| no key$"):
+        await record_contract(target)
+    assert _starts(tmp_path) == (2 if _sdk.IS_V2 else 1)
+
+
+@needs_v2
+async def test_two_reasons_to_try_the_other_protocol_do_not_add_up(tmp_path: Path) -> None:
+    target = _counting_starts(tmp_path, DISCOVER, f"sys.exit('unknown method'); {DISCOVER}")
+    target = StdioTarget(target.command, target.args, {"ONLY_NEW": "1"}, target.cwd)
+    for version, message in ((None, "unsupported version"), ("2025-06-18", "onnection closed")):
+        (tmp_path / "starts").write_text("")
+        with pytest.raises(RecordError, match=message):
+            await record_contract(target, protocol_version=version)
+        assert _starts(tmp_path) == 2
+
+
+async def test_a_server_that_answered_is_not_started_again(tmp_path: Path) -> None:
+    script = f"raise RefusalError(-32601, 'unknown method'); {DISCOVER}"
+    target = _counting_starts(tmp_path, DISCOVER, script)
+    path = tmp_path / "server.py"
+    path.write_text(path.read_text().replace(INITIALIZE, 'case "initialize" if sys.exit("bye"):'))
+    with pytest.raises(RecordError, match="onnection closed"):
+        await record_contract(target)
+    assert _starts(tmp_path) == 1
 
 
 async def test_records_the_metadata_of_a_result(tmp_path: Path) -> None:
@@ -483,6 +545,63 @@ class _Refusing(BaseHTTPRequestHandler):
 
     def log_message(self, *_: object) -> None:
         pass
+
+
+class _ClosingStream(BaseHTTPRequestHandler):
+    """An SSE server that closes the stream when it gets a request of the newest protocol.
+
+    If the path starts with ``/401``, it refuses all requests instead.
+    """
+
+    answers: queue.Queue[bytes | None]
+    streams = 0
+
+    def do_GET(self) -> None:
+        cls = type(self)
+        cls.answers = queue.Queue()
+        cls.streams += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"event: endpoint\ndata: {self.path}\n\n".encode())
+        while answer := self.answers.get(timeout=20):
+            self.wfile.write(b"event: message\ndata: " + answer + b"\n\n")
+
+    def do_POST(self) -> None:
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(401 if self.path.startswith("/401") else 202)
+        self.end_headers()
+        if request["method"] == "server/discover":
+            self.answers.put(None)
+        elif "id" in request:
+            result = raw_server._answer(request["method"], request.get("params") or {})
+            reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+            self.answers.put(json.dumps(reply).encode())
+
+    def log_message(self, *_: object) -> None:
+        pass
+
+
+@pytest.mark.parametrize("path", ["/sse", "/401/sse"])
+async def test_an_sse_server_that_closes_on_the_newest_protocol(path: str) -> None:
+    class Handler(_ClosingStream):
+        pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        target = HttpTarget(f"http://127.0.0.1:{server.server_port}{path}", transport="sse")
+        try:
+            if path == "/sse":
+                recorded = await record_contract(target, timeout=10)
+                assert recorded.server.protocol_version == "2025-06-18"
+                assert Handler.streams == (2 if _sdk.IS_V2 else 1)
+            else:
+                with pytest.raises(RecordError, match="HTTP status 401"):
+                    await record_contract(target, timeout=10)
+                assert Handler.streams == 1
+        finally:
+            server.shutdown()
 
 
 @pytest.fixture(scope="module")
