@@ -207,6 +207,19 @@ def test_server_errors_cannot_run_workflow_commands(
     _assert_no_workflow_commands(result.log)
 
 
+def test_log_that_the_console_cannot_show(act: Callable[..., Outcome], tmp_path: Path) -> None:
+    server = tmp_path / "server.py"
+    server.write_text("import sys\nsys.stderr.buffer.write('\\u5929\\u6c17\\n'.encode())\n")
+    target = f'"{sys.executable}" "{server}"'
+    result = act({"PYTHONIOENCODING": "cp1252"}, target=target, contract="\u5929.json")
+    assert result.exit_code == 2, result.log
+    assert "Traceback" not in result.log
+    assert "cannot read \u5929.json" in result.log
+    result = act({"PYTHONIOENCODING": "cp1252"}, target=target, contract=str(EXAMPLE))
+    assert result.exit_code == 2, result.log
+    assert "| \u5929\u6c17" in result.log
+
+
 def test_long_reports_are_cut(act: Callable[..., Outcome], tmp_path: Path) -> None:
     # GitHub drops a summary of more than 1 MiB.
     shared = "word " * 200

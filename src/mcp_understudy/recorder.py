@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+from base64 import b64encode
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 import yaml
 from pydantic import ValidationError
@@ -24,8 +28,9 @@ from mcp_understudy.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import Awaitable, Collection, Mapping, Sequence
     from pathlib import Path
+    from urllib.parse import SplitResult
 
     from pydantic import JsonValue
 
@@ -35,7 +40,13 @@ DEFAULT_TIMEOUT: Final = 60.0
 # A server that never stops handing out cursors would otherwise keep us here forever.
 _MAX_PAGES: Final = 1000
 
+# Shorter values are hidden only where they stand alone. They would garble a message otherwise.
+_MIN_HIDDEN_ANYWHERE: Final = 8
+
 _T = TypeVar("_T")
+
+_Explain: TypeAlias = Callable[[BaseException], str]
+"""Puts an error into words that are safe to show."""
 
 
 class RecordError(RuntimeError):
@@ -80,9 +91,16 @@ class HttpTarget:
     transport: Literal["http", "sse"] = "http"
 
     def __str__(self) -> str:
-        """The address without user info and query, which may contain credentials."""
-        parts = urlsplit(self.url)
-        return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+        """The address without the parts that may contain credentials.
+
+        Those are the user info, the query, and the path except for the usual endpoint names.
+        """
+        parts = split_url(self.url)
+        # A slash in a password ends the address early. Its first half then looks like the host.
+        if parts is None or re.search("[^/]@", parts.path):
+            return "the given URL"
+        path = re.sub(r"(/(?!(mcp|sse)(/|$))[^/]+)+", "/…", parts.path)
+        return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{path}"
 
 
 Target: TypeAlias = StdioTarget | HttpTarget
@@ -113,9 +131,11 @@ async def record_contract(
         RecordError: The server could not be reached, broke the protocol, or has no tool with
             the name used in one of the calls.
     """
-    return await _with_connection(
-        target, timeout, protocol_version, lambda server: _record(server, calls, on_failed_call)
-    )
+
+    async def record(connection: _sdk.Connection, explain: _Explain) -> Contract:
+        return await _record(connection, calls, on_failed_call, explain)
+
+    return await _with_connection("record", target, timeout, protocol_version, record)
 
 
 async def replay_contract(
@@ -131,44 +151,119 @@ async def replay_contract(
             anything other than its answer to a call.
     """
 
-    async def replay(connection: _sdk.Connection) -> tuple[Contract, list[ReplayOutcome]]:
-        current = await _record(connection, ())
+    async def replay(
+        connection: _sdk.Connection, explain: _Explain
+    ) -> tuple[Contract, list[ReplayOutcome]]:
+        current = await _record(connection, (), explain=explain)
         tools = {tool.name for tool in current.tools}
-        return current, await _replay(connection, baseline.samples, tools)
+        return current, await _replay(connection, baseline.samples, tools, explain)
 
-    return await _with_connection(target, timeout, baseline.server.protocol_version, replay)
+    return await _with_connection(
+        "check", target, timeout, baseline.server.protocol_version, replay
+    )
 
 
 async def _with_connection(
+    purpose: str,
     target: Target,
     timeout: float,
     protocol_version: str | None,
-    action: Callable[[_sdk.Connection], Awaitable[_T]],
+    action: Callable[[_sdk.Connection, _Explain], Awaitable[_T]],
 ) -> _T:
     """Connect, run the action, and turn whatever goes wrong into a ``RecordError``."""
+    http_errors = _sdk.HttpErrors()
+
+    def explain(error: BaseException) -> str:
+        return _explain(error, target, http_errors)
+
     handshake_only = protocol_version is not None and _sdk.starts_with_handshake(protocol_version)
     is_connected = False
     try:
         async with _sdk.connect(
-            _transport(target, timeout),
+            _transport(target, timeout, http_errors),
             timeout=timeout,
             client_version=version("mcp-understudy"),
             handshake_only=handshake_only,
         ) as connection:
             is_connected = True
-            return await action(connection)
+            return await action(connection, explain)
     except Exception as error:
         cause = _root_cause(error)
         if handshake_only and not is_connected and _sdk.is_handshake_refused(cause):
             # The server has dropped the older protocol since. Compare over what it speaks now.
-            return await _with_connection(target, timeout, None, action)
+            return await _with_connection(purpose, target, timeout, None, action)
         if isinstance(cause, RecordError):
-            raise RecordError(f"cannot record {target}: {cause}") from error
-        if isinstance(cause, ValidationError):
+            detail = str(cause)
+        elif isinstance(cause, ValidationError):
             detail = f"unexpected answer from the server:\n{describe_validation_error(cause)}"
         else:
-            detail = str(cause) or type(cause).__name__
-        raise RecordError(f"cannot record {target}: {detail}") from error
+            detail = explain(cause)
+        # The errors behind this one often have the whole URL in them, and a traceback shows them.
+        origin = None if isinstance(target, HttpTarget) else error
+        raise RecordError(f"cannot {purpose} {target}: {detail}") from origin
+
+
+def _explain(error: BaseException, target: Target, http_errors: _sdk.HttpErrors) -> str:
+    text = str(error) or type(error).__name__
+    if isinstance(target, StdioTarget):
+        return text
+    text = _hide_credentials(text, target)
+    status = http_errors.status(error)
+    if status is None:
+        return text
+    reason = f"HTTP status {status}"
+    if status in {known.value for known in HTTPStatus}:
+        reason += f" ({HTTPStatus(status).phrase})"
+    if not _sdk.says_only_status(error):
+        reason += f": {text.rstrip('.')}"
+    if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+        reason += ". Use --header to pass valid credentials"
+    return reason
+
+
+def _hide_credentials(text: str, target: HttpTarget) -> str:
+    """Cut out what may be a credential, both of the target and in any other URL."""
+    text = re.sub(r"https?://[^\s'\"<>]+", lambda match: _without_credentials(match[0]), text)
+    # The longest first, because one can be part of another.
+    for value in sorted(_credentials(target), key=lambda item: (-len(item), item)):
+        pattern = re.escape(value)
+        if len(value) < _MIN_HIDDEN_ANYWHERE:
+            pattern = rf"(?<!\w){pattern}(?!\w)"
+        text = re.sub(pattern, "***", text)
+    return text
+
+
+def _credentials(target: HttpTarget) -> set[str]:
+    """Everything in a target that may be a credential, in each form that a message can have."""
+    found: set[str] = set()
+    for value in target.headers.values():
+        found |= {value, value.partition(" ")[2]}  # Without a scheme such as "Bearer".
+    if parts := split_url(target.url):
+        user_info = parts.netloc.rpartition("@")[0]
+        found |= {user_info, *user_info.split(":", 1)}
+        found.add(b64encode(unquote(user_info).encode()).decode())  # As in an HTTP header.
+        for pair in re.split("[&;]", f"{parts.query}&{parts.fragment}"):
+            name, separator, value = pair.partition("=")
+            found.add(value if separator else name)
+        # Shorter ones are more likely to be words, like "api" or "weather".
+        found |= {part for part in parts.path.split("/") if len(part) >= _MIN_HIDDEN_ANYWHERE}
+    found |= {form(value) for value in found for form in (unquote, unquote_plus)}
+    return {value.strip() for value in found} - {""}
+
+
+def _without_credentials(url: str) -> str:
+    parts = split_url(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}" if parts else "…"
+
+
+def split_url(url: str) -> SplitResult | None:
+    """The parts of a URL, or ``None`` if it is not valid."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # Checked only when it is used.
+    except ValueError:
+        return None
+    return parts if parts.hostname else None
 
 
 def load_calls(path: Path) -> list[ToolCall]:
@@ -182,6 +277,8 @@ def load_calls(path: Path) -> list[ToolCall]:
         raise RecordError(f"invalid seed file {path}:\n{problems}") from error
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise RecordError(f"cannot read seed file {path}: {error}") from error
+    except RecursionError as error:
+        raise RecordError(f"cannot read seed file {path}: it is nested too deeply") from error
 
 
 class _SeedLoader(yaml.SafeLoader):
@@ -194,18 +291,35 @@ _SeedLoader.yaml_implicit_resolvers = {
 }
 
 
-def _transport(target: Target, timeout: float) -> _sdk.Transport:
+def _transport(target: Target, timeout: float, errors: _sdk.HttpErrors) -> _sdk.Transport:
     if isinstance(target, StdioTarget):
         return _sdk.stdio_transport(target.command, list(target.args), target.env, target.cwd)
+    if split_url(target.url) is None:
+        raise RecordError("the URL is not valid")
+    _check_headers(target.headers)
     if target.transport == "sse":
-        return _sdk.sse_transport(target.url, target.headers, timeout)
-    return _sdk.http_transport(target.url, target.headers)
+        return _sdk.sse_transport(target.url, target.headers, timeout, errors)
+    return _sdk.http_transport(target.url, target.headers, errors)
+
+
+def _check_headers(headers: Mapping[str, str]) -> None:
+    """Find what the HTTP client would refuse, because its error message repeats the value."""
+    for name, value in headers.items():
+        if not re.fullmatch(r"[\w!#$%&'*+.^`|~-]+", name, re.ASCII):
+            # The name is not repeated, because it may be a credential without its header.
+            raise RecordError("the name of a header has a character that is not allowed")
+        if value != value.strip() or not re.fullmatch(r"[\t -~]*", value):
+            raise RecordError(
+                f"the value of the header {name} has a character that is not allowed, "
+                "such as a line break or a space at the end"
+            )
 
 
 async def _record(
     connection: _sdk.Connection,
     calls: Sequence[ToolCall],
     on_failed_call: Callable[[ToolCall, str], None] | None = None,
+    explain: _Explain = str,
 ) -> Contract:
     capabilities = connection.capabilities
     tools: list[JsonObject] = []
@@ -213,12 +327,14 @@ async def _record(
     templates: list[JsonObject] = []
     prompts: list[JsonObject] = []
     if "tools" in capabilities:
-        tools = await _list_all(connection, "tools/list", "tools")
+        tools = await _list_all(connection, "tools/list", "tools", explain)
     if "resources" in capabilities:
-        resources = await _list_all(connection, "resources/list", "resources")
-        templates = await _list_all(connection, "resources/templates/list", "resourceTemplates")
+        resources = await _list_all(connection, "resources/list", "resources", explain)
+        templates = await _list_all(
+            connection, "resources/templates/list", "resourceTemplates", explain
+        )
     if "prompts" in capabilities:
-        prompts = await _list_all(connection, "prompts/list", "prompts")
+        prompts = await _list_all(connection, "prompts/list", "prompts", explain)
 
     unknown = {call.tool for call in calls} - {str(tool.get("name")) for tool in tools}
     if unknown:
@@ -227,7 +343,7 @@ async def _record(
     if calls:
         await connection.list_tools_for_calling()
         for call in calls:
-            response = await _call(connection, call)
+            response = await _call(connection, call, explain)
             if isinstance(response, ToolResponse):
                 samples.append(
                     SampleCall(tool=call.tool, arguments=call.arguments, response=response)
@@ -256,7 +372,9 @@ async def _record(
     return Contract.model_validate(contract)
 
 
-async def _list_all(connection: _sdk.Connection, method: str, key: str) -> list[JsonObject]:
+async def _list_all(
+    connection: _sdk.Connection, method: str, key: str, explain: _Explain = str
+) -> list[JsonObject]:
     """Collect every page of a listing."""
     items: list[JsonObject] = []
     seen: set[str] = set()
@@ -268,7 +386,7 @@ async def _list_all(connection: _sdk.Connection, method: str, key: str) -> list[
             # Servers often advertise a capability without implementing all of its methods.
             if _sdk.error_code(error) == _sdk.METHOD_NOT_FOUND:
                 return items
-            raise RecordError(f"{method} failed: {error}") from error
+            raise RecordError(f"{method} failed: {explain(error)}") from error
         entries = page.get(key)
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
             raise RecordError(f"{method} did not return a list of {key}")
@@ -283,17 +401,22 @@ async def _list_all(connection: _sdk.Connection, method: str, key: str) -> list[
 
 
 async def _replay(
-    connection: _sdk.Connection, samples: Sequence[SampleCall], tools: Collection[str]
+    connection: _sdk.Connection,
+    samples: Sequence[SampleCall],
+    tools: Collection[str],
+    explain: _Explain = str,
 ) -> list[ReplayOutcome]:
     outcomes: list[ReplayOutcome] = []
     if any(sample.tool in tools for sample in samples):
         await connection.list_tools_for_calling()
     for sample in samples:
-        outcomes.append(await _call(connection, sample) if sample.tool in tools else None)
+        outcomes.append(await _call(connection, sample, explain) if sample.tool in tools else None)
     return outcomes
 
 
-async def _call(connection: _sdk.Connection, call: ToolCall) -> ToolResponse | CallFailure:
+async def _call(
+    connection: _sdk.Connection, call: ToolCall, explain: _Explain
+) -> ToolResponse | CallFailure:
     """Execute one tool call.
 
     Raises:
@@ -305,8 +428,8 @@ async def _call(connection: _sdk.Connection, call: ToolCall) -> ToolResponse | C
         )
     except _sdk.ProtocolError as error:
         if _sdk.is_connection_closed(error):
-            raise RecordError(f"calling {call.tool} failed: {error}") from error
-        return CallFailure(str(error))
+            raise RecordError(f"calling {call.tool} failed: {explain(error)}") from error
+        return CallFailure(explain(error))
     if result.get("resultType", "complete") != "complete":
         return CallFailure(f"{call.tool} asked for user input, which a recording cannot give")
     try:
@@ -315,10 +438,18 @@ async def _call(connection: _sdk.Connection, call: ToolCall) -> ToolResponse | C
                 "content": result.get("content", []),
                 "structuredContent": result.get("structuredContent"),
                 "isError": result.get("isError", False),
+                "_meta": _own_metadata(result.get("_meta")),
             }
         )
     except ValidationError as error:
         return CallFailure(f"unexpected answer:\n{describe_validation_error(error)}")
+
+
+def _own_metadata(meta: JsonValue) -> JsonObject | None:
+    """The metadata of a result without the server's identity, which is in the contract already."""
+    if not isinstance(meta, dict):
+        return None
+    return {key: value for key, value in meta.items() if key != _sdk.SERVER_INFO_KEY} or None
 
 
 def _optional_text(value: JsonValue) -> str | None:

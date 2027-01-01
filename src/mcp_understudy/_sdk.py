@@ -7,9 +7,10 @@ and typed as ``Any``, because no single set of annotations describes both versio
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
 from importlib.metadata import version
@@ -32,6 +33,14 @@ UNSUPPORTED_PROTOCOL_VERSION: Final = -32022
 
 # The first version without the ``initialize`` handshake. Versions are dates, so they sort as text.
 _FIRST_WITHOUT_HANDSHAKE: Final = "2026-07-28"
+
+SERVER_INFO_KEY: Final = "io.modelcontextprotocol/serverInfo"
+"""Where the protocol puts the identity of the server in the ``_meta`` of every result."""
+
+# What the SDK says when all it knows is an HTTP status, which it does not mention.
+_STAND_INS_FOR_STATUS: Final = frozenset(
+    {"Server returned an error response", "Not Found", "Session terminated"}
+)
 
 _types: Any = import_module("mcp.types")
 _exceptions: Any = import_module("mcp.shared.exceptions")
@@ -99,6 +108,39 @@ def is_handshake_refused(error: BaseException) -> bool:
 Transport: TypeAlias = AbstractAsyncContextManager[Any]
 
 
+@dataclass(slots=True)
+class HttpErrors:
+    """Keeps the HTTP status of a refused request, which the SDK often does not pass on."""
+
+    _status: int | None = field(default=None, init=False)
+
+    def watch(self, client: Any) -> Any:
+        """Follow the requests of an HTTP client, and return that client."""
+        client.event_hooks["request"].append(self._on_request)
+        client.event_hooks["response"].append(self._on_response)
+        return client
+
+    def status(self, error: BaseException) -> int | None:
+        """The status behind an error, if the server answered with one that means an error."""
+        response = getattr(error, "response", None)
+        status = self._status if response is None else response.status_code
+        return status if status is not None and status >= 400 else None
+
+    # Only messages to the server count. It may refuse the other requests, which are optional.
+    async def _on_request(self, request: Any) -> None:
+        if request.method == "POST":
+            self._status = None
+
+    async def _on_response(self, response: Any) -> None:
+        if response.request.method == "POST":
+            self._status = response.status_code
+
+
+def says_only_status(error: BaseException) -> bool:
+    """Whether an error has nothing to say beyond the HTTP status behind it."""
+    return hasattr(error, "response") or str(error) in _STAND_INS_FOR_STATUS
+
+
 class _RawResult(BaseModel):
     """Accepts any result unchanged.
 
@@ -154,25 +196,52 @@ def stdio_transport(
     return transport
 
 
-def sse_transport(url: str, headers: Mapping[str, str], timeout: float) -> Transport:
+def sse_transport(
+    url: str, headers: Mapping[str, str], timeout: float, errors: HttpErrors
+) -> Transport:
     """Connect to a server that uses the older HTTP+SSE transport."""
     sse: Any = import_module("mcp.client.sse")
+    utilities: Any = import_module("mcp.shared._httpx_utils")
+    _hide_unwanted_logs()
+
+    def create_client(**options: Any) -> Any:
+        return errors.watch(utilities.create_mcp_http_client(**options))
+
     transport: Transport = sse.sse_client(
-        url, headers=dict(headers), timeout=timeout, sse_read_timeout=timeout
+        url,
+        headers=dict(headers),
+        timeout=timeout,
+        sse_read_timeout=timeout,
+        httpx_client_factory=create_client,
     )
     return transport
 
 
 @asynccontextmanager
-async def http_transport(url: str, headers: Mapping[str, str]) -> AsyncIterator[Any]:
+async def http_transport(
+    url: str, headers: Mapping[str, str], errors: HttpErrors | None = None
+) -> AsyncIterator[Any]:
     """Connect to a server that uses the Streamable HTTP transport."""
+    errors = errors or HttpErrors()
     http: Any = import_module("mcp.client.streamable_http")
     utilities: Any = import_module("mcp.shared._httpx_utils")
+    _hide_unwanted_logs()
     async with (
-        utilities.create_mcp_http_client(headers=dict(headers)) as client,
+        errors.watch(utilities.create_mcp_http_client(headers=dict(headers))) as client,
         http.streamable_http_client(url, http_client=client) as streams,
     ):
         yield streams[0], streams[1]
+
+
+def _hide_unwanted_logs() -> None:
+    """Keep the SDK's log off stderr, unless the program has set up logging.
+
+    Python prints warnings there that nobody handles. These can be tracebacks with the whole URL
+    in them, and so with its credentials. Whatever goes wrong is raised as well.
+    """
+    logger = logging.getLogger("mcp.client")
+    if not logger.handlers:
+        logger.addHandler(logging.NullHandler())
 
 
 @asynccontextmanager
