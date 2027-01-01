@@ -7,7 +7,7 @@ finite or reasonably sized.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Final, TypeGuard
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeGuard
 from urllib.parse import unquote
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ UPPER_BOUNDS: Final = ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "
 # altering one is not worked out.
 OPAQUE: Final = (
     *("pattern", "format", "contentEncoding", "contentMediaType", "contentSchema"),
-    *("multipleOf", "uniqueItems", "prefixItems", "additionalItems", "unevaluatedItems"),
+    *("multipleOf", "uniqueItems", "additionalItems", "unevaluatedItems"),
     *("contains", "minContains", "maxContains", "patternProperties", "propertyNames"),
     *("unevaluatedProperties", "dependentRequired", "dependentSchemas", "dependencies"),
     *("if", "then", "else", "not", "allOf", "anyOf", "oneOf"),
@@ -50,13 +50,17 @@ OPAQUE: Final = (
 )
 
 STRUCTURAL: Final = (
-    *("type", "enum", "const", "properties", "required", "additionalProperties", "items"),
+    *("type", "enum", "const", "properties", "required", "additionalProperties"),
+    *("items", "prefixItems"),
 )
 
 ASSERTIONS: Final = frozenset({*LOWER_BOUNDS, *UPPER_BOUNDS, *OPAQUE, *STRUCTURAL})
 
 # Definitions are compared wherever they are referenced, so an unused one does not matter.
 DEFINITIONS: Final = frozenset({"$defs", "definitions"})
+
+# Names that references can use. Following the references shows what changed behind them.
+IDENTITY: Final = frozenset({"$id", "$anchor", "$dynamicAnchor", "$recursiveAnchor"})
 
 NUMERIC_KEYWORDS: Final = frozenset(
     {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "format"}
@@ -82,6 +86,18 @@ KEYWORDS_BY_TYPE: Final[Mapping[str, frozenset[str]]] = {
 
 TYPED_KEYWORDS: Final = frozenset().union(*KEYWORDS_BY_TYPE.values())
 
+# Keywords that hold schemas by name. A name can look like a keyword without being one.
+_MAPS: Final = frozenset({"properties", "patternProperties", "dependentSchemas"}) | DEFINITIONS
+
+# Keywords that only have a meaning together, so that they cannot be merged one by one.
+_GROUPS: Final = (
+    ("items", "prefixItems", "additionalItems"),
+    ("contains", "minContains", "maxContains"),
+    ("if", "then", "else"),
+)
+
+_MAX_PAIRS: Final = 100_000
+
 
 class SchemaDocument:
     """One root schema, with the operations that need its definitions."""
@@ -89,6 +105,37 @@ class SchemaDocument:
     def __init__(self, root: JsonObject, budget: Budget) -> None:
         self.root = root
         self._budget = budget
+        self.has_loose_ends = False
+        """Whether a reference was met whose target is unknown, or not known for certain."""
+        self._named = self._find_names()
+
+    def _find_names(self) -> dict[str, JsonValue]:
+        """The subschemas that references can name by ``$id`` or ``$anchor``."""
+        named: dict[str, JsonValue] = {}
+        todo: list[tuple[JsonValue, bool]] = [(self.root, False)]
+        while todo:
+            value, is_embedded = todo.pop()
+            if isinstance(value, list):
+                todo.extend((item, is_embedded) for item in value)
+            if not isinstance(value, dict):
+                continue
+            name = value.get("$id")
+            if isinstance(name, str) and value is not self.root:
+                # The same name twice leaves open which one is meant.
+                named[name] = None if name in named else value
+                is_embedded = is_embedded or not name.startswith("#")
+            for keyword in ("$anchor", "$dynamicAnchor"):
+                if isinstance(anchor := value.get(keyword), str) and not is_embedded:
+                    named[f"#{anchor}"] = None if f"#{anchor}" in named else value
+            reference = value.get("$ref")
+            if is_embedded and isinstance(reference, str) and reference.startswith("#"):
+                self.has_loose_ends = True  # Relative to the embedded schema, not to the root.
+            todo.extend((item, is_embedded) for item in value.values())
+        return named
+
+    def definitions(self) -> str:
+        """A text form of all definitions that changes when one of them restricts other values."""
+        return canonical({key: restrictions(self.root.get(key), names=True) for key in DEFINITIONS})
 
     def resolve(self, schema: JsonValue) -> JsonObject | None:
         """Follow references and merge ``allOf``. Returns ``None`` for a malformed schema."""
@@ -107,10 +154,19 @@ class SchemaDocument:
             if not isinstance(target, dict):
                 break  # External or dangling: "$ref" stays and is compared as text.
             followed.add(reference)
-            node = {**target, **{key: value for key, value in node.items() if key != "$ref"}}
+            siblings = {key: value for key, value in node.items() if key != "$ref"}
+            if restricting := assertions(siblings):
+                # Both hold. Draft 7 ignores the siblings, but many of its validators do not.
+                notes = {key: value for key, value in siblings.items() if key not in ASSERTIONS}
+                node = {**notes, "allOf": [target, restricting]}
+                break
+            node = {**target, **siblings}
+        if "$dynamicRef" in node or "$recursiveRef" in node:
+            self.has_loose_ends = True
 
         if not is_well_formed(node):
             return None
+        node = modernise(node)
         if isinstance(parts := node.get("allOf"), list):
             node = self._merge_all_of(node, parts) or node
         if "const" in node:
@@ -126,6 +182,8 @@ class SchemaDocument:
             resolved = self.resolve(part)
             if resolved is None or merged is None:
                 return None
+            if len(parts) > 1 and resolved.keys() & {"unevaluatedProperties", "unevaluatedItems"}:
+                return None  # These only know about their own part.
             merged = merge_schemas(resolved, merged)
         return merged
 
@@ -150,35 +208,94 @@ class SchemaDocument:
                     return [base]  # Compared whole, as an opaque keyword.
                 notes = {key: value for key, value in merged.items() if key not in ASSERTIONS}
                 result.extend({**notes, **branch} for branch in self.branches(merged))
-            return result
+            return join_enums(result)
         return split_by_type(base)
 
-    def inline(self, value: JsonValue, followed: frozenset[str] = frozenset()) -> JsonValue:
+    def has_overlap(self, node: JsonObject) -> bool:
+        """Whether a resolved schema has a ``oneOf`` with options that one value might share.
+
+        Such a value is invalid, so widening one option can make others accept less. That is out
+        of reach of a comparison by branches.
+        """
+        for keyword in ("anyOf", "oneOf"):
+            options = node.get(keyword)
+            if not isinstance(options, list):
+                continue
+            resolved = [self.resolve(option) for option in options]
+            if any(option is not None and self.has_overlap(option) for option in resolved):
+                return True
+            if keyword == "anyOf" or len(options) < 2:
+                continue
+            if None in resolved or len(options) ** 2 > _MAX_PAIRS:
+                return True
+            split = [self.branches(option or {}) for option in resolved]
+            # Only a required property can rule out that two options share a value.
+            names = {
+                name for group in split for one in group for name in string_list(one, "required")
+            }
+            groups = [[self._shape(branch, names) for branch in group] for group in split]
+            if any(
+                not are_disjoint(first, second)
+                for i, group in enumerate(groups)
+                for first in group
+                for other in groups[i + 1 :]
+                for second in other
+            ):
+                return True
+        return False
+
+    def _shape(self, branch: JsonObject, names: set[str]) -> Shape:
+        declared = mapping(branch, "properties")
+        return branch, {
+            name: self.branches(self.resolve(declared[name]) or {})
+            for name in declared
+            if name in names
+        }
+
+    def inline(
+        self, value: JsonValue, followed: frozenset[str] = frozenset(), *, is_map: bool = False
+    ) -> JsonValue:
         """Replace local references by their targets, so that edited definitions show up."""
         self._budget.spend()
         if isinstance(value, list):
             return [self.inline(item, followed) for item in value]
         if not isinstance(value, dict):
             return value
+        if is_map:
+            return {name: self.inline(item, followed) for name, item in value.items()}
+        if "$dynamicRef" in value or "$recursiveRef" in value:
+            self.has_loose_ends = True
         reference = value.get("$ref")
         if isinstance(reference, str) and reference not in followed:
             target = self._lookup(reference)
             if isinstance(target, dict):
                 siblings = {key: item for key, item in value.items() if key != "$ref"}
-                return self.inline({**target, **siblings}, followed | {reference})
+                whole: JsonObject = (
+                    {"allOf": [target, siblings]}
+                    if assertions(siblings)
+                    else {**target, **siblings}
+                )
+                return self.inline(whole, followed | {reference})
         return {
-            key: self.inline(item, followed)
+            key: item
+            if key in ("enum", "const")
+            else self.inline(item, followed, is_map=key in _MAPS)
             for key, item in value.items()
             if key not in DEFINITIONS
         }
 
     def _lookup(self, reference: str) -> JsonValue:
-        """Resolve a local JSON pointer such as ``#/$defs/City``, or return ``None``."""
+        """Find what a reference such as ``#/$defs/City`` leads to, or return ``None``."""
         if reference == "#":
             return self.root
-        if not reference.startswith("#/"):
-            return None
-        target: JsonValue = self.root
+        target = self.root if reference.startswith("#/") else self._named.get(reference)
+        target = self._follow_pointer(reference, target) if target is self.root else target
+        self.has_loose_ends = self.has_loose_ends or target is None
+        return target
+
+    @staticmethod
+    def _follow_pointer(reference: str, root: JsonValue) -> JsonValue:
+        target = root
         for raw in reference[2:].split("/"):
             token = unquote(raw).replace("~1", "/").replace("~0", "~")
             if isinstance(target, dict) and token in target:
@@ -206,11 +323,94 @@ def is_well_formed(node: JsonObject) -> bool:
     )
 
 
+def modernise(node: JsonObject) -> JsonObject:
+    """Write what older drafts spell differently the way that the 2020-12 draft does."""
+    items, result = node.get("items"), dict(node)
+    if isinstance(items, list) and "prefixItems" not in node:
+        del result["items"]
+        rest = result.pop("additionalItems", True)
+        result["prefixItems"] = items
+        if rest is not True:
+            result["items"] = rest
+    dependencies = node.get("dependencies")
+    if isinstance(dependencies, dict) and not node.keys() & {
+        "dependentRequired",
+        "dependentSchemas",
+    }:
+        del result["dependencies"]
+        names: JsonObject = {k: item for k, item in dependencies.items() if isinstance(item, list)}
+        schemas = {key: item for key, item in dependencies.items() if key not in names}
+        result |= {"dependentRequired": names} if names else {}
+        result |= {"dependentSchemas": schemas} if schemas else {}
+    for keyword in ("patternProperties", "prefixItems"):
+        if result.get(keyword) in ({}, []):
+            del result[keyword]
+    return result
+
+
+def is_restrictive(value: JsonValue) -> bool:
+    """Whether a keyword such as ``additionalProperties`` rules anything out."""
+    return value is not None and value is not True and value != {}
+
+
+def are_entangled(first: JsonObject, second: JsonObject) -> bool:
+    """Whether keywords of two schemas would act on each other if they stood in one schema."""
+    for one, other in ((first, second), (second, first)):
+        if is_restrictive(one.get("additionalProperties")):
+            extra = mapping(other, "properties").keys() - mapping(one, "properties").keys()
+            if extra or mapping(other, "patternProperties"):
+                return True
+    for group in _GROUPS:
+        a: JsonObject = {key: first[key] for key in group if key in first}
+        b: JsonObject = {key: second[key] for key in group if key in second}
+        if a and b and canonical(a) != canonical(b):
+            return True
+    return False
+
+
+Shape: TypeAlias = tuple["JsonObject", "dict[str, list[JsonObject]]"]
+"""A branch, and the branches of those of its properties that can tell it from others."""
+
+
+def are_disjoint(first: Shape, second: Shape) -> bool:
+    """Whether it is certain that no value is valid under both branches."""
+    (a, a_properties), (b, b_properties) = first, second
+    if _have_no_common_value(a, b):
+        return True
+    if not a.get("type") == b.get("type") == "object":
+        return False
+    for one, ones, other, others in (
+        (a, a_properties, b, b_properties),
+        (b, b_properties, a, a_properties),
+    ):
+        for name in string_list(one, "required"):
+            if name in others:
+                if name in ones and all(
+                    _have_no_common_value(x, y) for x in ones[name] for y in others[name]
+                ):
+                    return True
+            elif other.get("additionalProperties") is False and "patternProperties" not in other:
+                return True
+    return False
+
+
+def _have_no_common_value(a: JsonObject, b: JsonObject) -> bool:
+    a_type, b_type = a.get("type"), b.get("type")
+    if isinstance(a_type, str) and isinstance(b_type, str) and a_type != b_type:
+        return {a_type, b_type} != {"integer", "number"}
+    a_values, b_values = a.get("enum"), b.get("enum")
+    if not isinstance(a_values, list) or not isinstance(b_values, list):
+        return False
+    return not {canonical(value) for value in a_values} & {canonical(value) for value in b_values}
+
+
 def merge_schemas(first: JsonObject, second: JsonObject) -> JsonObject | None:
     """Combine two schemas that must both hold. ``None`` if that has no simple form.
 
     Where both have the same annotation, the second one wins.
     """
+    if are_entangled(first, second):
+        return None
     result = dict(first)
     for key, value in second.items():
         if key not in result or key not in ASSERTIONS:
@@ -266,12 +466,32 @@ def split_by_type(node: JsonObject) -> list[JsonObject]:
             matching = [value for value in values if has_type(value, name)]
             if not matching:
                 continue
-            if name == "null":
+            if name == "null" or (name == "boolean" and len(set(map(canonical, matching))) == 2):
                 del branch["enum"]
             else:
                 branch["enum"] = matching
         result.append(branch)
     return result or [node]
+
+
+def join_enums(branches: list[JsonObject]) -> list[JsonObject]:
+    """Turn a union of constants, which differ in nothing else, into one list of values."""
+    result: list[JsonObject] = []
+    found: dict[str, JsonObject] = {}
+    for branch in branches:
+        values = branch.get("enum")
+        if not isinstance(values, list) or branch.keys() - ASSERTIONS:
+            result.append(branch)
+            continue
+        key = canonical({key: item for key, item in branch.items() if key != "enum"})
+        if key not in found:
+            found[key] = dict(branch)
+            result.append(found[key])
+            continue
+        known = found[key]["enum"]
+        if isinstance(known, list):
+            found[key]["enum"] = [*known, *values]
+    return [simpler for branch in result for simpler in split_by_type(branch)]
 
 
 def infer_types(node: JsonObject) -> list[str]:
@@ -280,7 +500,8 @@ def infer_types(node: JsonObject) -> list[str]:
     if isinstance(values, list):
         types = [json_type(value) for value in values]
         return ["number" if name == "integer" and "number" in types else name for name in types]
-    is_object, is_array = "properties" in node or "required" in node, "items" in node
+    is_object = bool(node.keys() & KEYWORDS_BY_TYPE["object"])
+    is_array = bool(node.keys() & KEYWORDS_BY_TYPE["array"])
     if is_object != is_array:
         return ["object" if is_object else "array"]
     return []
@@ -320,12 +541,40 @@ def intersect_types(first: JsonValue, second: JsonValue) -> JsonValue:
 
 def canonical(value: JsonValue) -> str:
     """A text form that is equal for equal JSON, unlike ``==``, where ``True == 1``."""
-    return json.dumps(value, sort_keys=True)
+    text = json.dumps(value, sort_keys=True)
+    # In JSON Schema, 1.0 and 1 are the same number.
+    return json.dumps(_with_whole_numbers(value), sort_keys=True) if ".0" in text else text
+
+
+def _with_whole_numbers(value: JsonValue) -> JsonValue:
+    if isinstance(value, list):
+        return [_with_whole_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _with_whole_numbers(item) for key, item in value.items()}
+    return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
 def assertions(node: JsonObject) -> JsonObject:
     """The part of a schema that restricts values, without descriptions and the like."""
     return {key: value for key, value in node.items() if key in ASSERTIONS}
+
+
+def restrictions(value: JsonValue, *, names: bool = False) -> JsonValue:
+    """A schema without anything that does not restrict values, at every level.
+
+    With ``names``, ``value`` maps names to schemas, and the names stay whatever they are.
+    """
+    if isinstance(value, list):
+        return [restrictions(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if names:
+        return {name: restrictions(item) for name, item in value.items()}
+    return {
+        key: item if key in ("enum", "const") else restrictions(item, names=key in _MAPS)
+        for key, item in value.items()
+        if key in ASSERTIONS or key in DEFINITIONS or key in IDENTITY
+    }
 
 
 def mapping(node: JsonObject, keyword: str) -> JsonObject:
@@ -334,7 +583,7 @@ def mapping(node: JsonObject, keyword: str) -> JsonObject:
 
 
 def has_default(schema: JsonObject, name: str) -> bool:
-    """Whether an object schema gives a default for one of its properties."""
+    """Whether an object schema itself gives a default for one of its properties."""
     declared = mapping(schema, "properties").get(name)
     return isinstance(declared, dict) and "default" in declared
 

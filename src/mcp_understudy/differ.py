@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeGuard, TypeVar
 from mcp_understudy._schema import (
     ASSERTIONS,
     DEFINITIONS,
+    IDENTITY,
     LOWER_BOUNDS,
     OPAQUE,
     UPPER_BOUNDS,
@@ -33,9 +34,10 @@ from mcp_understudy._schema import (
     TooComplexError,
     assertions,
     canonical,
-    has_default,
     is_number,
+    is_restrictive,
     mapping,
+    restrictions,
     string_list,
 )
 
@@ -273,6 +275,8 @@ class _Finding:
 # Generous for real tools. It stops a hostile or generated schema from hanging a CI job.
 _MAX_STEPS: Final = 50_000
 
+_SAFE_INTEGERS: Final = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
+
 _ZERO_IS_NO_BOUND: Final = frozenset({"minLength", "minItems", "minProperties"})
 
 
@@ -298,7 +302,13 @@ class _SchemaDiffer:
         if canonical(self._old.root) == canonical(self._new.root):
             return []
         try:
-            return self._diff_node(self._old.root, self._new.root, "")
+            findings = self._diff_node(self._old.root, self._new.root, "")
+            if (self._old.has_loose_ends or self._new.has_loose_ends) and (
+                self._old.definitions() != self._new.definitions()
+            ):
+                message = "definitions changed, and a reference to them cannot be followed"
+                findings.append(_Finding(_Effect.INCOMPATIBLE, "", message))
+            return findings
         except (TooComplexError, RecursionError):
             message = "schema changed, and is too complex or deeply nested to compare in detail"
             return [_Finding(_Effect.INCOMPATIBLE, "", message)]
@@ -313,14 +323,37 @@ class _SchemaDiffer:
         return [
             *self._diff_annotations(old_node, new_node, path),
             *self._diff_branches(self._old.branches(old_node), self._new.branches(new_node), path),
+            *self._diff_exclusive_options(old_node, new_node, path),
         ]
+
+    def _diff_exclusive_options(
+        self, old: JsonObject, new: JsonObject, path: str
+    ) -> Iterator[_Finding]:
+        """Report a changed ``oneOf`` whose options may overlap, which makes its effect unclear."""
+
+        def options(document: SchemaDocument, node: JsonObject) -> JsonObject:
+            keywords = [key for key in ("anyOf", "oneOf") if key in node]
+            return {key: restrictions(document.inline(node[key])) for key in keywords}
+
+        before, after = options(self._old, old), options(self._new, new)
+        if canonical(before) == canonical(after):
+            return
+        was_unclear, is_unclear = self._old.has_overlap(old), self._new.has_overlap(new)
+        if not was_unclear and not is_unclear:
+            return
+        effect, message = _Effect.INCOMPATIBLE, "oneOf changed, and its options may overlap"
+        if canonical(list(before.values())) == canonical(list(after.values())):
+            effect = _Effect.NARROWED if "oneOf" in after else _Effect.WIDENED
+            verb = "may no longer" if "oneOf" in after else "may now"
+            message = f"a value {verb} match more than one option"
+        yield _Finding(effect, path, message)
 
     # -- annotations ------------------------------------------------------------------
 
     def _diff_annotations(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
         for keyword in _ordered_union(old, new):
             before, after = old.get(keyword), new.get(keyword)
-            if keyword in ASSERTIONS or keyword in DEFINITIONS:
+            if keyword in ASSERTIONS or keyword in DEFINITIONS or keyword in IDENTITY:
                 continue
             if (keyword in old) == (keyword in new) and canonical(before) == canonical(after):
                 continue
@@ -452,13 +485,21 @@ class _SchemaDiffer:
             untyped = old if old_type is None else new
             if effect is _Effect.INCOMPATIBLE or not assertions(untyped):
                 return
+            if (old_type, new_type) == ("number", "integer"):
+                # Some libraries add these to every integer. They say nothing more than the type.
+                new = {
+                    key: value
+                    for key, value in new.items()
+                    if key in old or key not in _SAFE_INTEGERS or value != _SAFE_INTEGERS[key]
+                }
 
         yield from self._diff_enum(old, new, path)
         yield from self._diff_bounds(old, new, path)
         yield from self._diff_opaque(old, new, path)
-        if "object" in (old_type, new_type):
+        is_open = old_type is None and new_type is None
+        if is_open or "object" in (old_type, new_type):
             yield from self._diff_object(old, new, path)
-        if "array" in (old_type, new_type):
+        if is_open or "array" in (old_type, new_type):
             yield from self._diff_items(old, new, path)
 
     def _diff_enum(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
@@ -507,16 +548,27 @@ class _SchemaDiffer:
                 before, after = before or None, after or None
             if before is None and after is None:
                 continue
-            if before is None:
-                effect = _Effect.NARROWED
-            elif after is None:
-                effect = _Effect.WIDENED
-            elif canonical(self._old.inline(before)) == canonical(self._new.inline(after)):
-                continue
-            else:
-                effect = _Effect.INCOMPATIBLE
+            kind = ChangeKind.SCHEMA
             message = _describe_change(keyword, before is not None, after is not None)
-            yield _Finding(effect, path, message, before, after)
+            if before is not None and after is not None:
+                is_map = keyword in ("patternProperties", "dependentSchemas")
+                old_text = self._old.inline(before, is_map=is_map)
+                new_text = self._new.inline(after, is_map=is_map)
+                if canonical(old_text) == canonical(new_text):
+                    continue
+                effect = _Effect.INCOMPATIBLE
+                if canonical(restrictions(old_text, names=is_map)) == canonical(
+                    restrictions(new_text, names=is_map)
+                ):
+                    effect, kind = _Effect.COMPATIBLE, ChangeKind.DESCRIPTION
+                    message = f"wording inside {keyword} changed"
+            elif keyword == "minContains" or any(
+                is_restrictive(node.get(rest)) for node in (old, new) for rest in _rest_of(keyword)
+            ):
+                effect = _Effect.INCOMPATIBLE
+            else:
+                effect = _Effect.NARROWED if before is None else _Effect.WIDENED
+            yield _Finding(effect, path, message, before, after, kind)
 
     def _diff_object(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
         old_properties, new_properties = mapping(old, "properties"), mapping(new, "properties")
@@ -524,12 +576,15 @@ class _SchemaDiffer:
         is_input = self._direction is _Direction.INPUT
         noun = "parameter" if is_input else "field"
 
+        def has_default(document: SchemaDocument, properties: JsonObject, name: str) -> bool:
+            return "default" in (document.resolve(properties.get(name, True)) or {})
+
         for name in _ordered_union(old_properties, new_properties, old_required, new_required):
             at = _join(path, name)
             was_required, is_required = name in old_required, name in new_required
             # Some libraries list a parameter as required although it has a default, and accept
             # calls without it. Others reject those, so it is worth a warning but not an alarm.
-            is_excused = is_input and is_required and has_default(new, name)
+            is_excused = is_input and is_required and has_default(self._new, new_properties, name)
             existed = name in old_properties or was_required
             exists = name in new_properties or is_required
             before, after = old_properties.get(name), new_properties.get(name)
@@ -552,6 +607,9 @@ class _SchemaDiffer:
                 # In a typed map every key was already described, by the map's value type.
                 if isinstance(values := old.get("additionalProperties"), dict) and values:
                     yield from self._diff_node(values, new_properties.get(name, True), at)
+                if mapping(old, "patternProperties"):
+                    message = f"patternProperties may already have described this {noun}"
+                    yield _Finding(_Effect.INCOMPATIBLE, at, message)
                 continue
             if was_required != is_required:
                 effect = _Effect.NARROWED if is_required else _Effect.WIDENED
@@ -559,12 +617,19 @@ class _SchemaDiffer:
                 if is_excused:
                     effect, message = _Effect.COMPATIBLE, f"{message}, with a default"
                 yield _Finding(effect, at, message, was_required, is_required)
-            elif is_input and is_required and has_default(old, name) and not is_excused:
+            elif (
+                is_input
+                and is_required
+                and has_default(self._old, old_properties, name)
+                and not is_excused
+            ):
                 message = f"required {noun} no longer has a default"
                 yield _Finding(_Effect.NARROWED, at, message, True, True)
-            # A name can be required without being described; it then allows any value.
+            # A name can be required without being described. It then allows what any other does.
             yield from self._diff_node(
-                old_properties.get(name, True), new_properties.get(name, True), at
+                old_properties.get(name, old.get("additionalProperties", True)),
+                new_properties.get(name, new.get("additionalProperties", True)),
+                at,
             )
 
         yield from self._diff_additional_properties(old, new, path)
@@ -576,14 +641,23 @@ class _SchemaDiffer:
             old.get("additionalProperties", True),
             new.get("additionalProperties", True),
         )
-        if before is not False and after is not False:
+        if ("additionalProperties" in old) != ("additionalProperties" in new) and (
+            is_restrictive(old.get("unevaluatedProperties"))
+            or is_restrictive(new.get("unevaluatedProperties"))
+        ):
+            message = "additionalProperties changed next to unevaluatedProperties"
+            yield _Finding(_Effect.INCOMPATIBLE, path, message, before, after)
+        elif before is not False and after is not False:
             yield from self._diff_node(before, after, _join(path, "*"))
         elif before is not after:
             closed = after is False
             other = before if closed else after
             # Closing or opening an object that lists its properties cannot affect a consumer
             # that sticks to the list. For a free-form object the extra keys are the content.
+            # An input that explicitly takes anything and lists nothing is free-form as well.
             has_fixed_shape = not path or "properties" in old
+            if closed and "additionalProperties" in old and not old.get("properties"):
+                has_fixed_shape = False
             if other in (True, {}) and has_fixed_shape:
                 effect = _Effect.COMPATIBLE
             else:
@@ -592,7 +666,36 @@ class _SchemaDiffer:
             yield _Finding(effect, path, message, before, after)
 
     def _diff_items(self, old: JsonObject, new: JsonObject, path: str) -> Iterator[_Finding]:
-        yield from self._diff_node(old.get("items", True), new.get("items", True), f"{path}[]")
+        old_rest, new_rest = old.get("items", True), new.get("items", True)
+        old_first, new_first = old.get("prefixItems", []), new.get("prefixItems", [])
+        if not isinstance(old_first, list) or not isinstance(new_first, list):
+            if canonical(old_first) != canonical(new_first):
+                message = "malformed prefixItems changed"
+                yield _Finding(_Effect.INCOMPATIBLE, path, message, old_first, new_first)
+            old_first = new_first = []
+        for i in range(max(len(old_first), len(new_first))):
+            before = old_first[i] if i < len(old_first) else old_rest
+            after = new_first[i] if i < len(new_first) else new_rest
+            yield from self._diff_node(before, after, f"{path}[{i}]")
+        if (len(old_first) != len(new_first) or ("items" in old) != ("items" in new)) and (
+            is_restrictive(old.get("unevaluatedItems"))
+            or is_restrictive(new.get("unevaluatedItems"))
+        ):
+            message = "items changed next to unevaluatedItems"
+            yield _Finding(_Effect.INCOMPATIBLE, path, message, old_first, new_first)
+        yield from self._diff_node(old_rest, new_rest, f"{path}[]")
+
+
+def _rest_of(keyword: str) -> tuple[str, ...]:
+    """The keywords that restrict only what this one does not cover.
+
+    Next to one of those, adding a keyword can allow more, and removing it can allow less.
+    """
+    if keyword == "patternProperties":
+        return ("additionalProperties", "unevaluatedProperties")
+    if keyword in ("contains", "if", "then", "else", "allOf", "anyOf", "oneOf", "dependentSchemas"):
+        return ("unevaluatedProperties", "unevaluatedItems")
+    return ()
 
 
 def _type_effect(old: JsonValue, new: JsonValue) -> _Effect:

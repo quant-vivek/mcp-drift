@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Final
 
@@ -74,11 +75,11 @@ class MockServer:
         self._tools = {tool.name: _MockTool(tool, strict=strict) for tool in contract.tools}
         try:
             self._samples = {
-                sample.key: _sdk.build_result("tools/call", _dump(sample.response))
+                sample.key: _sdk.build_unchanged("tools/call", _dump(sample.response))
                 for sample in contract.samples
             }
             self._listings = {
-                method: _sdk.build_listing(method, {key: [_dump(item) for item in items]})
+                method: _sdk.build_unchanged(method, {key: [_dump(item) for item in items]})
                 for method, key, items in (
                     ("tools/list", "tools", contract.tools),
                     ("resources/list", "resources", contract.resources),
@@ -288,6 +289,8 @@ def _validator(
     It yields nothing if the schema itself cannot be used: a real server with a faulty schema
     still answers calls. Remote references are never fetched, since the mock is for offline use.
     """
+    readable = _without_foreign_patterns(schema)
+    schema = readable if isinstance(readable, dict) else {}
     validator_class = validators.validator_for(schema, default=validators.Draft202012Validator)
     try:
         validator_class.check_schema(schema)
@@ -307,6 +310,36 @@ def _validator(
             logger.warning("not validating against an unusable schema: %s", error)
 
     return problems
+
+
+def _without_foreign_patterns(value: JsonValue) -> JsonValue:
+    """Drop regular expressions that Python cannot read, and keep the rest of the schema.
+
+    Most of them are valid in JavaScript, such as ``\\p{L}``, so the real server can use them.
+    """
+    if isinstance(value, list):
+        return [_without_foreign_patterns(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: _without_foreign_patterns(item) for key, item in value.items()}
+    if isinstance(pattern := value.get("pattern"), str) and not _is_readable(pattern):
+        logger.warning("not checking a pattern that Python cannot read: %s", pattern)
+        del result["pattern"]
+    patterns = value.get("patternProperties")
+    if isinstance(patterns, dict) and not all(map(_is_readable, patterns)):
+        logger.warning("not checking patternProperties that Python cannot read")
+        # Without them, it is unknown which of the other keys are allowed.
+        for keyword in ("patternProperties", "additionalProperties", "unevaluatedProperties"):
+            result.pop(keyword, None)
+    return result
+
+
+def _is_readable(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+    except (re.error, OverflowError, RecursionError):
+        return False
+    return True
 
 
 def _without_defaults(check: Callable[..., Any]) -> Callable[..., Any]:

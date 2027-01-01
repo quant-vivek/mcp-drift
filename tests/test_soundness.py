@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 
-from helpers import diff_input, diff_output, worst
+from helpers import diff_input, diff_output, diff_tools, obj, tool, worst
 from mcp_understudy import Severity
 
 SCHEMAS_PER_SEED = 300
@@ -111,6 +111,161 @@ def _only_declared(value: Any, schemas: list[dict[str, Any]]) -> Any:
                 item, [found for d in declarations for found in _alternatives(d)]
             )
     return result
+
+
+# -- keywords that act on each other --------------------------------------------------------
+
+
+def _rich_schema(rng: random.Random, depth: int = 2) -> dict[str, Any]:
+    """Like ``_random_schema``, with references and keywords that depend on their neighbours."""
+    choice = rng.random()
+    if not depth or choice < 0.3:
+        return _random_schema(rng, depth)
+    if choice < 0.42:
+        return {"oneOf": [_rich_schema(rng, depth - 1) for _ in range(rng.randint(1, 3))]}
+    if choice < 0.52:
+        first, second = ({name: _random_schema(rng, 0)} for name in "ab")
+        parts: list[dict[str, Any]] = [
+            {"type": "object", "properties": first},
+            {"type": "object", "properties": second},
+        ]
+        if rng.random() < 0.5:
+            parts[0]["additionalProperties"] = rng.choice([False, _random_schema(rng, 0)])
+        return {"allOf": parts}
+    if choice < 0.66:
+        reference: dict[str, Any] = {"$ref": rng.choice(["#/$defs/D", "D", "#A"])}
+        if rng.random() < 0.6:
+            properties = {"b": _random_schema(rng, 0)}
+            reference |= {
+                "type": "object",
+                "properties": properties,
+                "required": [rng.choice("ab")],
+            }
+        return reference
+    if choice < 0.84:
+        schema: dict[str, Any] = {"type": "object"}
+        options: dict[str, Any] = {
+            "patternProperties": {"^a": _random_schema(rng, 0)},
+            "properties": {"b": _random_schema(rng, 0)},
+            "additionalProperties": rng.choice([False, True, _random_schema(rng, 0)]),
+            "unevaluatedProperties": False,
+            "dependentRequired": {"a": ["b"]},
+        }
+        chances = (0.5, 0.5, 0.7, 0.2, 0.2)
+    else:
+        schema = {"type": "array"}
+        options = {
+            "prefixItems": [_random_schema(rng, 0) for _ in range(rng.randint(1, 2))],
+            "items": rng.choice([False, _random_schema(rng, 0)]),
+            "contains": _random_schema(rng, 0),
+            "minContains": rng.choice([0, 1, 2]),
+            "unevaluatedItems": False,
+        }
+        chances = (0.6, 0.6, 0.3, 0.2, 0.1)
+    picked = [key for key, chance in zip(options, chances, strict=True) if rng.random() < chance]
+    return {**schema, **{key: options[key] for key in picked}}
+
+
+def _with_definition(schema: dict[str, Any], definition: dict[str, Any]) -> dict[str, Any]:
+    """A tool's input with a parameter ``x``, and a definition it can refer to in three ways."""
+    definitions = {"D": {"$id": "D", **definition}, "A": {"$anchor": "A", **definition}}
+    return {**obj("x", x=schema), "$defs": definitions}
+
+
+def _rich_subschemas(schema: Any) -> list[dict[str, Any]]:
+    if isinstance(schema, list):
+        return [found for item in schema for found in _rich_subschemas(item)]
+    if not isinstance(schema, dict):
+        return []
+    found = [schema]
+    for key, item in schema.items():
+        is_map = key in ("properties", "patternProperties")
+        found += _rich_subschemas(list(item.values()) if is_map else item if key != "enum" else [])
+    return [part for part in found if part is not schema.get("dependentRequired")]
+
+
+def _rich_edit(rng: random.Random, schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop one keyword somewhere, replace it, or replace the whole subschema."""
+    result = copy.deepcopy(schema)
+    part, other = rng.choice(_rich_subschemas(result)), _rich_schema(rng, 1)
+    keywords = [key for key in part if key != "type"]
+    if keywords and rng.random() < 0.6:
+        del part[rng.choice(keywords)]
+        if rng.random() < 0.5 and other.get("type") == part.get("type"):
+            part.update({key: item for key, item in other.items() if key not in part})
+    else:
+        part.clear()
+        part.update(other)
+    return result
+
+
+def _declared_names(schemas: list[dict[str, Any]]) -> set[str]:
+    """The keys that schemas say something about, out of those used in these tests."""
+    parts = _rich_subschemas(schemas)
+    names = {name for part in parts for name in part.get("properties", {})}
+    names |= {"a", "ab"} if any("patternProperties" in part for part in parts) else set()
+    is_map = any(isinstance(part.get("additionalProperties"), dict) for part in parts)
+    return names | ({"a", "b", "ab", "c"} if is_map else set())
+
+
+def _keys(value: Any) -> set[str]:
+    if isinstance(value, list):
+        return {key for item in value for key in _keys(item)}
+    return {*value, *_keys(list(value.values()))} if isinstance(value, dict) else set()
+
+
+def _rich_values(rng: random.Random) -> list[Any]:
+    lists = [[rng.choice(SCALARS) for _ in range(rng.randint(1, 3))] for _ in range(40)]
+    objects = [
+        {
+            name: rng.choice([*SCALARS, {"a": 1}])
+            for name in ("a", "b", "ab", "c")
+            if rng.random() < 0.5
+        }
+        for _ in range(60)
+    ]
+    return [*SCALARS, *lists, *objects]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_no_break_is_hidden_by_keywords_that_act_on_each_other(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - reproducible, not secret
+    breaks = 0
+    for _ in range(SCHEMAS_PER_SEED):
+        schema, definition = _rich_schema(rng), _random_schema(rng, 1)
+        edits_definition = "$ref" in str(schema) and rng.random() < 0.3
+        old = _with_definition(schema, definition)
+        new = (
+            _with_definition(schema, _random_schema(rng, 1))
+            if edits_definition
+            else _with_definition(_rich_edit(rng, schema), definition)
+        )
+        accepts_old, accepts_new = Draft202012Validator(old), Draft202012Validator(new)
+        for key, loser, winner in (
+            ("inputSchema", accepts_new, accepts_old),
+            ("outputSchema", accepts_old, accepts_new),
+        ):
+            used = [schema, definition] if "$ref" in str(schema) else [schema]
+            names = _declared_names(used) | {"x"}  # See _only_declared.
+            broken = [
+                value
+                for value in _rich_values(rng)
+                if _keys(value) <= names
+                and winner.is_valid({"x": value})
+                and not loser.is_valid({"x": value})
+            ]
+            if broken:
+                breaks += 1
+                report = diff_tools({**tool(), key: old}, {**tool(), key: new})
+                assert worst(report) is Severity.BREAKING, (key, old, new, broken[0])
+    assert breaks > SCHEMAS_PER_SEED / 3
+
+
+def test_rich_schemas_never_differ_from_themselves() -> None:
+    rng = random.Random(1)  # noqa: S311 - reproducible, not secret
+    for _ in range(SCHEMAS_PER_SEED):
+        schema = tool(inputSchema=_with_definition(_rich_schema(rng), _random_schema(rng, 1)))
+        assert diff_tools(schema, copy.deepcopy(schema)).changes == ()
 
 
 @pytest.mark.parametrize("seed", [21, 22, 23, 31, 33])

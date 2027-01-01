@@ -246,6 +246,29 @@ async def test_unusable_input_schema_does_not_block_the_tool() -> None:
     assert _sdk._dump(result)["isError"] is False
 
 
+async def test_pattern_from_another_language_disables_only_itself() -> None:
+    name = {**STRING, "pattern": r"^\p{L}+$", "maxLength": 5}
+    closed = {"patternProperties": {r"^\p{L}": STRING}, "additionalProperties": False}
+    declared = tool(inputSchema=obj("name", name=name, tags={"type": "object", **closed}))
+    for arguments, is_error in (
+        ({"name": "Zoë"}, False),
+        ({"name": "Zoë", "tags": {"é": "x"}}, False),
+        ({}, True),
+        ({"name": 3}, True),
+        ({"name": "too long"}, True),
+    ):
+        result = _sdk._dump(await _respond(declared, **arguments))
+        assert result["isError"] is is_error, arguments
+
+
+async def test_recorded_links_keep_their_exact_address() -> None:
+    link = {"type": "resource_link", "name": "a", "uri": "HTTP://Example.com"}
+    sample = {"tool": "t", "arguments": {}, "response": {"content": [link]}}
+    server = MockServer(contract(tools=[tool()], samples=[sample]))
+    result: Any = _sdk._dump(await server._call_tool({"name": "t", "arguments": {}}))
+    assert result["content"][0]["uri"] == "HTTP://Example.com"
+
+
 async def test_remote_references_are_never_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*_arguments: object, **_options: object) -> None:
         pytest.fail("tried to use the network")

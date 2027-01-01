@@ -238,6 +238,18 @@ def test_severity_depends_on_direction(
         ({"type": "boolean", "minimum": 4}, {"type": "boolean"}),
         ({"type": "array"}, {"type": "array", "items": {}}),
         ({}, True),
+        ({"enum": ["a", "b"]}, {"anyOf": [{"const": "a"}, {"const": "b"}]}),
+        ({"type": "boolean"}, {"enum": [True, False]}),
+        ({"enum": [1, 2.5]}, {"enum": [1.0, 2.5]}),
+        ({"type": "array", "items": [STRING]}, {"type": "array", "prefixItems": [STRING]}),
+        (
+            {"type": "array", "items": [STRING], "additionalItems": False},
+            {"type": "array", "prefixItems": [STRING], "items": False},
+        ),
+        (
+            {"type": "object", "dependencies": {"a": ["b"]}},
+            {"type": "object", "dependentRequired": {"a": ["b"]}},
+        ),
     ],
 )
 def test_equivalent_spellings_are_not_drift(before: object, after: object) -> None:
@@ -399,6 +411,107 @@ def test_hidden_characters_always_warn(field: str) -> None:
     assert "invisible characters (U+200B, U+E0041)" in change.message
 
 
+# -- keywords that act on each other, and references by name ------------------------------
+
+CLOSED: dict[str, Any] = {"type": "object", "additionalProperties": False}
+NUMBER = {"type": "number"}
+
+
+@pytest.mark.parametrize(
+    ("narrower", "wider"),
+    [
+        ({"oneOf": [NUMBER, INTEGER]}, {"anyOf": [NUMBER, INTEGER]}),
+        ({"oneOf": [obj("a", a=STRING), obj("a", a=STRING, b=STRING)]}, obj("a", a=STRING)),
+        (CLOSED, {**CLOSED, "patternProperties": {"^x-": STRING}}),
+        (
+            {"allOf": [{**obj(a=STRING), **CLOSED}, obj(b=STRING)]},
+            {"allOf": [obj(a=STRING), obj(b=STRING)]},
+        ),
+        (
+            {"type": "array", "contains": STRING},
+            {"type": "array", "contains": STRING, "minContains": 0},
+        ),
+    ],
+)
+def test_keywords_that_act_on_each_other(narrower: object, wider: object) -> None:
+    assert worst(diff_input(wider, narrower)) is BREAKING
+    assert worst(diff_output(narrower, wider)) is BREAKING
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"additionalProperties": STRING}, {"additionalProperties": INTEGER}),
+        (obj(a=STRING) | {"items": STRING}, obj(a=INTEGER) | {"items": STRING}),
+        (
+            {"type": "array", "prefixItems": [INTEGER], "items": STRING},
+            {"type": "array", "items": STRING},
+        ),
+        ({"prefixItems": [obj(definitions=STRING)]}, {"prefixItems": [obj(definitions=INTEGER)]}),
+        ({"not": obj(definitions=STRING)}, {"not": obj(definitions=INTEGER)}),
+        (obj("b", b=STRING), {**obj("b"), "additionalProperties": INTEGER}),
+        ({"type": "object", "patternProperties": {"^a": STRING}}, obj(a=INTEGER)),
+    ],
+)
+def test_changes_that_are_easy_to_overlook(before: object, after: object) -> None:
+    for diff in (diff_input, diff_output):
+        assert worst(diff(before, after)) is BREAKING
+
+
+def test_adding_to_a_union_whose_options_cannot_overlap_is_not_breaking() -> None:
+    def option(kind: str) -> dict[str, Any]:
+        return obj("kind", kind={"const": kind})
+
+    before, after = {"oneOf": [option("a"), NULL]}, {"oneOf": [option("a"), option("b"), NULL]}
+    assert worst(diff_input(before, after)) is WARNING
+    # "Exactly one of a and b" can overlap, but a change next to it does not touch that.
+    choice = {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]}
+    before, after = obj(a=STRING, b=STRING) | choice, obj(a=STRING, b=STRING, c=STRING) | choice
+    assert worst(diff_input(before, after)) is WARNING
+
+
+def test_closing_an_input_that_explicitly_took_anything() -> None:
+    before = {"type": "object", "additionalProperties": True}
+    assert worst(diff_tools(tool(inputSchema=before), tool(inputSchema=CLOSED))) is BREAKING
+    # Without the explicit promise it is most likely just a tool without parameters.
+    assert worst(diff_tools(tool(), tool(inputSchema=CLOSED))) is WARNING
+
+
+def test_integer_with_the_bounds_that_libraries_add_is_one_change() -> None:
+    bounds = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
+    assert only(diff_input(NUMBER, {**INTEGER, **bounds})).message.startswith("type changed")
+    assert len(diff_input(NUMBER, {**INTEGER, "minimum": 0}).changes) == 2
+
+
+@pytest.mark.parametrize(
+    ("reference", "name"),
+    [
+        ({"$ref": "City"}, {"$id": "City"}),
+        ({"$ref": "#City"}, {"$anchor": "City"}),
+        ({"$ref": "#City"}, {"$id": "#City"}),
+        ({"$dynamicRef": "#City"}, {"$dynamicAnchor": "City"}),
+        ({"$ref": "https://example.com/City"}, {"$id": "City"}),
+        ({"$ref": "#/$defs/City", "properties": {"b": STRING}}, {}),
+        ({"$ref": "#/$defs/City", "required": ["b"]}, {}),
+    ],
+)
+def test_changes_behind_every_kind_of_reference(
+    reference: dict[str, Any], name: dict[str, Any]
+) -> None:
+    def declared(code: object, **notes: str) -> dict[str, Any]:
+        definition = {**name, **obj("code", code=code), **notes}
+        return tool(inputSchema={**obj(x=reference), "$defs": {"City": definition}})
+
+    assert worst(diff_tools(declared(STRING), declared(INTEGER))) is BREAKING
+    assert worst(diff_tools(declared(STRING), declared(STRING, title="New"))) in (None, INFO)
+
+
+def test_wording_inside_a_keyword_that_is_compared_whole_is_a_warning() -> None:
+    before = {"type": "string", "not": {"const": "a", "description": "Old"}}
+    after = {"type": "string", "not": {"const": "a", "description": "New"}}
+    assert only(diff_input(before, after)).severity is WARNING
+
+
 # -- schemas nobody should send -----------------------------------------------------------
 
 MALFORMED: list[object] = [
@@ -441,9 +554,12 @@ def test_self_reference_terminates() -> None:
         assert worst(diff_tools(looping, tool(inputSchema=obj(x=STRING)))) is BREAKING
 
 
-def test_large_union_is_compared_in_detail() -> None:
-    options = [obj(kind={"const": i}, **{f"p{j}": STRING for j in range(10)}) for i in range(200)]
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+def test_large_union_is_compared_in_detail(keyword: str) -> None:
+    options = [
+        obj("kind", kind={"const": i}, **{f"p{j}": STRING for j in range(10)}) for i in range(200)
+    ]
     edited = copy.deepcopy(options)
     edited[7]["properties"]["p3"] = INTEGER
-    change = only(diff_input({"anyOf": options}, {"anyOf": edited}))
+    change = only(diff_input({keyword: options}, {keyword: edited}))
     assert change.path == "inputSchema.x.p3"
