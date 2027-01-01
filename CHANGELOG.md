@@ -5,6 +5,11 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a server command given as one text, as in the GitHub Action, can contain quoted paths.
+  Before, the quotes were taken as part of the path, so the server was not found.
+
 ## [0.2.3] - 2027-01-01
 
 Fixes for what a test against 122 public servers found. Contracts recorded with earlier versions
