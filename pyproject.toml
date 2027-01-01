@@ -44,7 +44,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/quant-vivek/mcp-understudy"
 Issues = "https://github.com/quant-vivek/mcp-understudy/issues"
-Changelog = "https://github.com/quant-vivek/mcp-understudy/releases"
+Documentation = "https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md"
+Changelog = "https://github.com/quant-vivek/mcp-understudy/blob/main/CHANGELOG.md"
 
 [project.scripts]
 mcp-understudy = "mcp_understudy.cli:app"
