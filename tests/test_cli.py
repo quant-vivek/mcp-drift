@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +26,7 @@ from mcp_understudy import (
     load_contract,
     save_contract,
 )
+from mcp_understudy import cli as cli_module
 from mcp_understudy.cli import _crop_to_difference, _report_json, app
 
 if TYPE_CHECKING:
@@ -168,10 +174,172 @@ def test_usage_errors(arguments: tuple[str, ...]) -> None:
     assert run(*arguments).exit_code == 2
 
 
-def test_header_errors_do_not_repeat_the_value() -> None:
-    result = run("record", "--header", "do-not-show", "http://host.test/mcp")
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("--header", "do-not-show", "http://host.test/mcp"),
+        ("http://host.test/mcp", "--header=X-Key: do-not-show"),
+        ("http://host.test/mcp", "-HX-Key: do-not-show"),
+        ("http://host.test/mcp", "X-Key: do-not-show"),
+        ("--env", "=do-not-show", "python"),
+    ],
+)
+def test_usage_errors_do_not_repeat_credentials(arguments: tuple[str, ...]) -> None:
+    result = run("record", *arguments)
     assert result.exit_code == 2
     assert "do-not-show" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        ("python 'server.py", "quote"),
+        ("http://[x/mcp", "the URL is not valid"),
+        ("http://host.test:port/mcp", "the URL is not valid"),
+        ("wss://user:do-not-show@host.test/mcp", "only http and https"),
+        (" HTTP://user:do-not-show@127.0.0.1:9/mcp?q=do-not-show", "http://127.0.0.1:9/mcp: "),
+    ],
+)
+@pytest.mark.parametrize("command", ["record", "verify"])
+def test_targets_that_make_no_sense(command: str, target: str, message: str) -> None:
+    options = ("-c", EXAMPLE) if command == "verify" else ()
+    result = run(command, *options, target)
+    _assert_one_line_error(result, message)
+    assert "do-not-show" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["mock", "verify"])
+def test_deeply_nested_contract_file(command: str, tmp_path: Path) -> None:
+    path = _write(tmp_path / "deep.json", tool(inputSchema={"x": "?"}))
+    path.write_text(path.read_text().replace('"?"', "[" * 100_000 + "]" * 100_000))
+    arguments = (path,) if command == "mock" else ("-c", path, *SERVER)
+    _assert_one_line_error(run(command, *arguments), "nested too deeply")
+
+
+@pytest.mark.parametrize("number", ["nan", "inf"])
+def test_record_of_a_server_that_sends_numbers_json_does_not_have(
+    number: str, tmp_path: Path
+) -> None:
+    script = RAW_SERVER_SCRIPT.read_text().replace(
+        '"inputSchema": {"type": "object"}',
+        f'"inputSchema": {{"type": "object", "maximum": float("{number}")}}',
+    )
+    path = _write(tmp_path / "contract.json", tool())
+    before = path.read_bytes()
+    _assert_one_line_error(run("record", "-o", path, sys.executable, "-c", script), "NaN")
+    assert path.read_bytes() == before
+
+
+def _assert_one_line_error(result: Any, message: str) -> None:
+    assert result.exit_code == 2, result.output
+    (line,) = result.stderr.splitlines()
+    assert line.startswith("error: ")
+    assert message in line
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code", "message"),
+    [
+        (RecursionError("do-not-show"), 2, "unexpected RecursionError at cli.py:"),
+        (ExceptionGroup("do-not-show", [ValueError("do-not-show")]), 2, "unexpected ExceptionG"),
+        (SystemExit(1), 2, ""),
+        (BrokenPipeError(), 2, ""),
+        # What a shell reports for a command that was stopped with Ctrl-C.
+        (KeyboardInterrupt(), 130, ""),
+    ],
+    ids=["exception", "group", "exit", "pipe", "interrupt"],
+)
+def test_nothing_unexpected_looks_like_drift(
+    error: BaseException,
+    exit_code: int,
+    message: str,
+    recorded: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise error
+
+    monkeypatch.setattr(cli_module, "diff_contracts", fail)
+    result = run("verify", "-c", recorded, *SERVER)
+    assert result.exit_code == exit_code, result.output
+    assert message in result.stderr
+    assert "do-not-show" not in result.output  # It could hold a credential.
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell")
+@pytest.mark.parametrize("options", ["", "--json"])
+def test_a_closed_pipe_does_not_look_like_drift(recorded: Path, options: str) -> None:
+    verify = f"'{MCP_UNDERSTUDY}' verify {options} -c '{recorded}' '{SERVER[0]}' '{SERVER[1]}'"
+    # The reader is gone long before there is a report.
+    process = subprocess.run(
+        ["/bin/sh", "-c", f'{{ {verify}; echo "exit $?" >&2; }} | true'],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    assert "exit 2" in process.stderr
+    assert "Traceback" not in process.stderr
+    assert "BrokenPipe" not in process.stderr
+
+
+def test_verify_with_the_contract_as_target(
+    recorded: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for target in ((recorded, *SERVER), (recorded,)):
+        result = run("verify", *target)
+        _assert_one_line_error(result, "To compare with it, use --contract")
+    # Only a file that is there can have been meant as the contract.
+    monkeypatch.chdir(tmp_path)
+    result = run("verify", "-c", recorded, "missing.json")
+    assert result.exit_code == 2
+    assert "--contract" not in result.output
+
+
+@pytest.mark.parametrize("options", [(), ("--replay",)], ids=["declared", "replay"])
+def test_errors_of_verify_do_not_speak_of_recording(
+    recorded: Path, options: tuple[str, ...]
+) -> None:
+    result = run("verify", *options, "-c", recorded, sys.executable, "-c", "pass")
+    assert result.exit_code == 2
+    assert "cannot check command" in result.stderr
+    assert "cannot record" not in result.stderr
+
+
+def test_options_after_the_server_command_are_passed_on_with_a_warning(
+    recorded: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    script = tmp_path / "server.py"
+    script.write_text(
+        f"import runpy, sys\nprint(*sys.argv[1:], file=open('arguments.txt', 'w'))\n"
+        f"sys.argv[1:] = []\nrunpy.run_path({SERVER[1]!r}, run_name='__main__')\n"
+    )
+    verify = ("verify", "--json", "-c", recorded, sys.executable, script)
+    result = run(*verify, "--strict", "--timeout=5", "--own-option", "value")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["failed"] is False
+    (line,) = (line for line in result.stderr.splitlines() if line.startswith("warning: "))
+    assert "--strict, --timeout" in line
+    assert "If you meant verify" in line
+    assert "own-option" not in line
+    passed_on = (tmp_path / "arguments.txt").read_text()
+    assert passed_on == "--strict --timeout=5 --own-option value\n"
+
+    result = run("record", sys.executable, script, "--output", "x.json")
+    assert result.exit_code == 0, result.output
+    assert "warning: --output " in result.stderr
+    assert "If you meant record" in result.stderr
+
+    # Neither are options of `verify`, and a quoted command line cannot be misunderstood.
+    for target in (
+        (sys.executable, script, "--output", "--strictly"),
+        (f'"{sys.executable}" "{script}" --strict',),
+    ):
+        result = run("verify", "-c", recorded, *target)
+        assert result.exit_code == 0, result.output
+        assert "warning: " not in result.stderr
 
 
 def test_version() -> None:
@@ -449,3 +617,159 @@ def test_mock_keeps_stdout_for_the_protocol() -> None:
         check=False,
     )
     assert (process.returncode, process.stdout) == (0, b"")
+
+
+@pytest.mark.parametrize(
+    "options", [("--help",), ("record",), ("verify",), ("verify", "--json"), ("bad\u5929",)]
+)
+def test_output_that_the_console_cannot_show(options: tuple[str, ...], tmp_path: Path) -> None:
+    # What Windows uses by default when the output goes to a file or a pipe.
+    script = RAW_SERVER_SCRIPT.read_text()
+    for name in ("old_only", "raw"):
+        script = script.replace(f'"{name}"', '"\u5929\u6c17"')
+    path = _raw_contract(tmp_path / "contract.json", "2025-06-18")
+    extra = {"record": ("-o", tmp_path / "new.json"), "verify": ("-c", path)}.get(options[0])
+    target = () if extra is None else (*extra, sys.executable, "-c", script)
+    process = subprocess.run(
+        [MCP_UNDERSTUDY, *options, *map(str, target)],
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "COLUMNS": "140"},
+        capture_output=True,
+        encoding="cp1252",
+        timeout=30,
+        check=False,
+    )
+    assert process.returncode == (2 if extra is None and options != ("--help",) else 0)
+    assert "Traceback" not in process.stderr
+    if options == ("verify",):
+        assert "\\u5929\\u6c17" in process.stdout
+
+
+# -- mock --------------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
+
+
+def test_mock_on_a_port_in_use() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        port = other.getsockname()[1]
+        result = run("mock", EXAMPLE, "--transport", "http", "--port", port)
+    _assert_one_line_error(result, f"port {port} is already in use. Use --port to choose another")
+
+
+def test_mock_on_an_address_of_another_machine() -> None:
+    # Reserved for documentation, so no machine has it.
+    options = ("--transport", "http", "--host", "192.0.2.1", "--port", _free_port())
+    _assert_one_line_error(run("mock", EXAMPLE, *options), "cannot listen on 192.0.2.1")
+
+
+if sys.platform != "win32":
+    import fcntl
+    import termios
+
+    def _control_terminal() -> None:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    @pytest.mark.parametrize(
+        ("key", "exit_code"), [(b"\x03", -signal.SIGINT), (b"\x04", 0)], ids=["ctrl-c", "ctrl-d"]
+    )
+    def test_mock_in_a_terminal(key: bytes, exit_code: int) -> None:
+        keyboard, terminal = os.openpty()
+        # Without an echo of the key, which macOS would want to be read before the process ends.
+        settings = termios.tcgetattr(terminal)
+        settings[3] &= ~termios.ECHO
+        termios.tcsetattr(terminal, termios.TCSANOW, settings)
+        process = subprocess.Popen(
+            [MCP_UNDERSTUDY, "mock", str(EXAMPLE)],
+            stdin=terminal,
+            stdout=terminal,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=_control_terminal,
+        )
+        limit = threading.Timer(20, process.kill)
+        limit.start()
+        try:
+            assert process.stderr is not None
+            line = process.stderr.readline().decode()
+            assert "weather" in line
+            assert "waiting for an MCP client" in line
+            time.sleep(0.5)  # It says so right before it starts to read.
+            os.write(keyboard, key)
+            assert process.wait(timeout=5) == exit_code
+            assert process.stderr.read() == b""
+        finally:
+            limit.cancel()
+            process.kill()
+            process.communicate()
+            os.close(keyboard)
+            os.close(terminal)
+
+
+def test_mock_leaves_the_interrupt_handler_as_it_was() -> None:
+    script = (
+        "import signal, sys, threading\n"
+        "from mcp_understudy.cli import app\n"
+        "def mock(): app(['mock', sys.argv[1]], standalone_mode=False)\n"
+        "before = signal.getsignal(signal.SIGINT)\n"
+        "mock()\n"
+        "assert signal.getsignal(signal.SIGINT) is before\n"
+    )
+    in_thread = (
+        "import sys, threading\n"
+        "from mcp_understudy.cli import app\n"
+        "codes = []\n"
+        "def mock(): codes.append(app(['mock', sys.argv[1]], standalone_mode=False))\n"
+        "thread = threading.Thread(target=mock)\nthread.start()\nthread.join()\n"
+        "assert codes == [None], codes\n"
+    )
+    for code in (script, in_thread):
+        process = subprocess.run(
+            [sys.executable, "-c", code, str(EXAMPLE)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert (process.returncode, process.stderr) == (0, b"")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such signals")
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_mock_stops_on_a_signal(number: signal.Signals) -> None:
+    process = subprocess.Popen(
+        [MCP_UNDERSTUDY, "mock", str(EXAMPLE)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        process.stdin.write(b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n')
+        process.stdin.flush()
+        assert b'"id":1' in process.stdout.readline()
+        process.send_signal(number)
+        assert process.wait(timeout=5) == -number
+    finally:
+        process.kill()
+        _, errors = process.communicate()
+    assert errors == b""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reports a closed pipe differently")
+def test_mock_whose_client_has_gone_away() -> None:
+    process = subprocess.Popen(
+        [MCP_UNDERSTUDY, "mock", str(EXAMPLE)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert process.stdout is not None
+    process.stdout.close()
+    _, errors = process.communicate(b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n', timeout=30)
+    assert (process.returncode, errors) == (2, b"")
