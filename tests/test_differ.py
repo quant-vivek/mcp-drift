@@ -458,6 +458,22 @@ def test_changes_that_are_easy_to_overlook(before: object, after: object) -> Non
         assert worst(diff(before, after)) is BREAKING
 
 
+def test_a_union_with_an_option_that_nothing_fits() -> None:
+    def declared(*options: object) -> dict[str, Any]:
+        return {**obj("b", b=STRING), "anyOf": list(options)}
+
+    before, after = declared(STRING, obj(a=STRING)), declared(NULL, obj(a=INTEGER))
+    assert worst(diff_input(before, after)) is BREAKING
+    assert diff_input(before, declared(obj(a=STRING))).changes == ()
+
+
+def test_a_union_that_only_one_side_can_take_apart() -> None:
+    texts = {"allOf": [{"contains": STRING}, {"contains": INTEGER}]}
+    before, after = {"anyOf": [texts, obj(a=STRING)]}, {"anyOf": [NULL, obj(a=INTEGER)]}
+    for diff in (diff_input, diff_output):
+        assert worst(diff(before, after)) is BREAKING
+
+
 def test_adding_to_a_union_whose_options_cannot_overlap_is_not_breaking() -> None:
     def option(kind: str) -> dict[str, Any]:
         return obj("kind", kind={"const": kind})

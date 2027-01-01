@@ -287,6 +287,10 @@ class _Finding:
 # Generous for real tools. It stops a hostile or generated schema from hanging a CI job.
 _MAX_STEPS: Final = 150_000
 
+# Adding or removing these has no clear effect. The unions are only met here if they could not be
+# taken apart, and then the other side may well have one that could.
+_UNCLEAR_ALONE: Final = frozenset({"minContains", "allOf", "anyOf", "oneOf"})
+
 _SAFE_INTEGERS: Final = {"minimum": 1 - 2**53, "maximum": 2**53 - 1}
 
 _ZERO_IS_NO_BOUND: Final = frozenset({"minLength", "minItems", "minProperties"})
@@ -654,7 +658,7 @@ class _SchemaDiffer:
                 ):
                     effect, kind = _Effect.COMPATIBLE, ChangeKind.DESCRIPTION
                     message = f"wording inside {keyword} changed"
-            elif keyword == "minContains" or any(
+            elif keyword in _UNCLEAR_ALONE or any(
                 is_restrictive(node.get(rest)) for node in (old, new) for rest in _rest_of(keyword)
             ):
                 effect = _Effect.INCOMPATIBLE

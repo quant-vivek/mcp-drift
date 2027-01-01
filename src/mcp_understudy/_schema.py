@@ -228,12 +228,14 @@ class SchemaDocument:
             result: list[JsonObject] = []
             for option in options:
                 resolved = self.resolve(option)
+                if resolved is not None and have_no_common_type(shared, resolved):
+                    continue  # Nothing can fit this option.
                 merged = None if resolved is None else merge_schemas(shared, resolved)
                 if merged is None:
                     return [base]  # Compared whole, as an opaque keyword.
                 notes = {key: value for key, value in merged.items() if key not in ASSERTIONS}
                 result.extend({**notes, **branch} for branch in self.branches(merged))
-            return join_enums(result)
+            return join_enums(result) or [{"not": {}}]
         return split_by_type(base)
 
     def has_overlap(self, node: JsonObject, keyword: str) -> bool:
@@ -529,6 +531,11 @@ def _are_distinct(
             ):
                 return True
     return False
+
+
+def have_no_common_type(first: JsonObject, second: JsonObject) -> bool:
+    a, b = first.get("type"), second.get("type")
+    return a is not None and b is not None and intersect_types(a, b) is None
 
 
 def merge_schemas(first: JsonObject, second: JsonObject) -> JsonObject | None:
