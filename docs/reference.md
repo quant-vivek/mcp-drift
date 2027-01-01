@@ -255,7 +255,7 @@ A server started by command runs with the Python, Node.js and packages that earl
 up:
 
 ```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.3
+      - uses: quant-vivek/mcp-understudy@v0.2.4
         env:
           API_KEY: ${{ secrets.API_KEY }}
         with:
