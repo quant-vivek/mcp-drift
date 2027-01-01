@@ -539,6 +539,9 @@ def _dump(model: BaseModel | None) -> JsonObject:
 Handler: TypeAlias = Callable[["JsonObject"], Awaitable[Any]]
 """Takes a request's params and returns what ``build_result`` or ``build_unchanged`` built."""
 
+request_id: contextvars.ContextVar[int | str] = contextvars.ContextVar("request_id")
+"""The id that the client gave to the request that a handler is answering."""
+
 # What a handler of version 2 wants to send as it is, in the request being answered.
 _unchanged: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "unchanged", default=None
@@ -598,14 +601,18 @@ def create_server(
 
 
 def _v1_handler(handler: Handler) -> Callable[[Any], Awaitable[Any]]:
+    context: Any = import_module("mcp.server.lowlevel.server").request_ctx
+
     async def handle(request: Any) -> Any:
+        request_id.set(context.get().request_id)
         return _types.ServerResult(await handler(_dump(request.params)))
 
     return handle
 
 
 def _v2_handler(handler: Handler) -> Callable[[Any, Any], Awaitable[Any]]:
-    async def handle(_context: Any, params: Any) -> Any:
+    async def handle(context: Any, params: Any) -> Any:
+        request_id.set(context.request_id)
         result = await handler(_dump(params))
         if not isinstance(result, _Unchanged):
             return result

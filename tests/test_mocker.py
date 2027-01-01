@@ -139,7 +139,7 @@ def _send(mock: subprocess.Popen[str], **message: object) -> None:
     mock.stdin.flush()
 
 
-def _send_call(mock: subprocess.Popen[str], call_id: int, page: str) -> None:
+def _send_call(mock: subprocess.Popen[str], call_id: int | str, page: str) -> None:
     params = {"name": "t", "arguments": {"page": page}}
     _send(mock, id=call_id, method="tools/call", params=params)
 
@@ -178,10 +178,10 @@ def test_late_reply_does_not_reach_the_call_after_it(tmp_path: Path) -> None:
     ]
     # Shows that the first reply went out while the second call was waiting.
     assert log.read_text(encoding="utf-8").splitlines() == [
-        'mcp-understudy: tool t: waiting 0.5s before answering {"page": "first"}',
-        'mcp-understudy: tool t: waiting 1.5s before answering {"page": "second"}',
-        'mcp-understudy: tool t: answering {"page": "first"} after 0.5s',
-        'mcp-understudy: tool t: answering {"page": "second"} after 1.5s',
+        'mcp-understudy: tool t, request 1: waiting 0.5s before answering {"page": "first"}',
+        'mcp-understudy: tool t, request 2: waiting 1.5s before answering {"page": "second"}',
+        'mcp-understudy: tool t, request 1: answering {"page": "first"} after 0.5s',
+        'mcp-understudy: tool t, request 2: answering {"page": "second"} after 1.5s',
     ]
 
 
@@ -196,11 +196,28 @@ def test_log_says_when_a_delayed_call_is_cancelled(tmp_path: Path) -> None:
         _send_call(mock, 3, "short")
         while (reply := _receive(mock))["id"] != 3:
             assert "result" not in reply  # Version 1 of the SDK confirms with an error.
-    assert log.read_text(encoding="utf-8").splitlines() == [
-        'mcp-understudy: tool t: waiting 60s before answering {"page": "slow"}',
-        'mcp-understudy: tool t: not answering {"page": "slow"}, cancelled or disconnected',
-        'mcp-understudy: tool t: waiting 0.5s before answering {"page": "short"}',
-        'mcp-understudy: tool t: answering {"page": "short"} after 0.5s',
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert [line.removeprefix("mcp-understudy: tool t, ") for line in lines] == [
+        'request 1: waiting 60s before answering {"page": "slow"}',
+        'request 1: not answering {"page": "slow"}, cancelled or disconnected',
+        'request 3: waiting 0.5s before answering {"page": "short"}',
+        'request 3: answering {"page": "short"} after 0.5s',
+    ]
+
+
+def test_log_tells_two_equal_calls_apart(tmp_path: Path) -> None:
+    path, log = tmp_path / "slow.json", tmp_path / "log.txt"
+    _save_pages(path, same=0.5)
+    with _raw_mock(path, log) as mock:
+        _send_call(mock, 1, "same")
+        _send_call(mock, "b\n", "same")
+        assert {_receive(mock)["id"], _receive(mock)["id"]} == {1, "b\n"}
+    # Sorted, because both are answered at almost the same time.
+    assert sorted(log.read_text(encoding="utf-8").splitlines()) == [
+        'mcp-understudy: tool t, request "b\\n": answering {"page": "same"} after 0.5s',
+        'mcp-understudy: tool t, request "b\\n": waiting 0.5s before answering {"page": "same"}',
+        'mcp-understudy: tool t, request 1: answering {"page": "same"} after 0.5s',
+        'mcp-understudy: tool t, request 1: waiting 0.5s before answering {"page": "same"}',
     ]
 
 
