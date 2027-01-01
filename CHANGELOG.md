@@ -5,6 +5,11 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+## [0.2.5] - 2027-01-01
+
+The mock can now keep a client waiting, as a user asked. Contracts recorded with earlier versions
+still work.
+
 ### Added
 
 - A sample in a contract can have `delaySeconds`. The mock waits that long before it answers that
@@ -167,7 +172,8 @@ The first release, published as `mcp-drift-check` with the command `mcp-drift`.
 - Support for stdio, Streamable HTTP and SSE, for versions 1 (from 1.24) and 2 of the `mcp` SDK, and
   for Python 3.11 and later.
 
-[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.4...main
+[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.5...main
+[0.2.5]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.5
 [0.2.4]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.4
 [0.2.3]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.3
 [0.2.2]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.2

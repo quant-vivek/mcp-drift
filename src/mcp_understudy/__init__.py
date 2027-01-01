@@ -15,7 +15,7 @@ from mcp_understudy.models import (
     save_contract,
 )
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 __all__ = [
     "Change",
