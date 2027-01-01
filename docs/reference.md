@@ -51,7 +51,8 @@ calls:
 - **The calls really run**, in this order, and again with each `verify --replay`. Leave out anything
   with side effects you do not want.
 - Choose calls that always give the same answer, or the contract changes with every recording.
-- Responses are saved as they are. Check them for private data before you commit the file.
+- Responses are saved as they are, including their `_meta`. Check them for private data before you
+  commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
   leaves it out, says so, saves everything else and exits with 1.
@@ -63,8 +64,8 @@ calls:
 mcp-understudy mock mcp-understudy.json
 ```
 
-This serves the contract over stdio. It prints nothing and waits for a client, so your agent or test
-normally starts it. For HTTP, at `http://127.0.0.1:8000/mcp`:
+This serves the contract over stdio and waits for a client, so your agent or test normally starts
+it. For HTTP, at `http://127.0.0.1:8000/mcp`:
 
 ```bash
 mcp-understudy mock mcp-understudy.json --transport http --port 8000
@@ -105,7 +106,7 @@ mcp-understudy verify --contract search.drift.json https://example.com/mcp
 | --- | --- |
 | 0 | Nothing breaking has changed. With `--strict`: no warnings either. |
 | 1 | The server has drifted. |
-| 2 | The comparison could not be made: the server is down, the contract is missing, an option is wrong, or the contract needs [another SDK version](#sdk-versions). |
+| 2 | The comparison could not be made: the server is down, the contract is missing, an option is wrong, the contract needs [another SDK version](#sdk-versions), or something unexpected went wrong. |
 
 ### Replaying sample calls
 
@@ -210,7 +211,8 @@ For a remote server, use a header:
 mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
-The contract contains neither the command or URL of the server nor these values.
+The contract contains neither the command or URL of the server nor these values. Error messages leave
+out the credentials in a URL or header, and most of the path of the URL.
 
 A URL whose path ends in `/sse` is reached over the older SSE transport, and any other URL over
 Streamable HTTP. Use `--transport` to choose one yourself.
@@ -241,7 +243,7 @@ A server started by command runs with the Python, Node.js and packages that earl
 up:
 
 ```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.1
+      - uses: quant-vivek/mcp-understudy@v0.2.2
         env:
           API_KEY: ${{ secrets.API_KEY }}
         with:
@@ -334,8 +336,8 @@ app. Each accepts `strict=True`.
   a sample call.
 - When a schema is too unusual or complex to compare in detail, a change to it is reported as
   breaking. False alarms are possible there; the aim is not to miss a break. One example is a `oneOf`
-  whose options are not clearly distinct: a change to an option is reported as breaking, even where it
-  may be harmless.
+  whose options can overlap: it is reported as breaking if an option may have gained a value that
+  another one accepts too, even if no such value is ever used.
 - MCP safety hints are claims made by the server. `mcp-understudy` tells you when they change, not
   whether they are true.
 
