@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import subprocess
 import time
 from contextlib import asynccontextmanager, nullcontext
 from functools import partial
@@ -109,6 +110,46 @@ async def test_delayed_sample_keeps_only_its_own_caller_waiting(
             stopping = time.monotonic()
     # A mock that waits for page two would hold up every test suite that uses a long delay.
     assert time.monotonic() - stopping < 20
+
+
+def test_late_reply_does_not_reach_the_call_after_it(tmp_path: Path) -> None:
+    """A client that gave up on a call without cancelling it still gets that reply later on."""
+    samples = [
+        {
+            "tool": "t",
+            "arguments": {"call": name},
+            "response": {"content": [{"type": "text", "text": name}]},
+            "delaySeconds": delay,
+        }
+        for name, delay in (("first", 0.5), ("second", 1.5))
+    ]
+    path = tmp_path / "slow.json"
+    save_contract(contract(tools=[tool()], samples=samples), path)
+    client = {"name": "test", "version": "1"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+    # Written by hand, because a client of the SDK may cancel the call, or hide the late reply.
+    messages: list[dict[str, Any]] = [
+        {"id": 0, "method": "initialize", "params": hello},
+        {"method": "notifications/initialized"},
+        {"id": 1, "method": "tools/call", "params": {"name": "t", "arguments": {"call": "first"}}},
+        {"id": 2, "method": "tools/call", "params": {"name": "t", "arguments": {"call": "second"}}},
+    ]
+    with subprocess.Popen(
+        [MCP_UNDERSTUDY, "mock", str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+    ) as mock:
+        assert mock.stdin is not None
+        assert mock.stdout is not None
+        for message in messages:
+            mock.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            mock.stdin.flush()
+        _, *replies = (json.loads(mock.stdout.readline()) for _ in range(3))
+    assert [(reply["id"], reply["result"]["content"][0]["text"]) for reply in replies] == [
+        (1, "first"),
+        (2, "second"),
+    ]
 
 
 # -- tool calls --------------------------------------------------------------------------
