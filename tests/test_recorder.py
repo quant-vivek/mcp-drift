@@ -211,6 +211,9 @@ class _Refusing(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         self.wfile.write(b"event: endpoint\ndata: /401/messages?id=session-x6\n\n")
+        # Version 1 of the SDK sets up logging to stderr when it gets one that it does not know.
+        unknown = json.dumps({"jsonrpc": "2.0", "method": "notifications/unknown"})
+        self.wfile.write(f"event: message\ndata: {unknown}\n\n".encode())
         self.wfile.flush()
         threading.Event().wait(5)
 
@@ -326,6 +329,55 @@ async def test_answers_that_repeat_credentials_are_cleaned(refusing_address: str
         _assert_harmless(reason)
 
 
+@pytest.mark.parametrize(
+    ("url", "headers", "echoed"),
+    [
+        ("http://do-not-show@h/mcp", {}, b64encode(b"do-not-show:").decode()),
+        ("http://u:do%2Dnot-show@h/mcp", {}, "do-not-show do%2Dnot-show"),
+        ("http://h/mcp", {"Cookie": "a=1; sid=do-not-show"}, "session do-not-show expired"),
+        (
+            "http://h/mcp",
+            {"Authorization": f"Basic {b64encode(b'name:do-not-show').decode()}"},
+            "wrong password do-not-show",
+        ),
+        ("http://h/mcp?do-not-show=", {}, "do-not-show="),
+        ("http://h/mcp?do-not-show==", {}, "do-not-show=="),
+        ("http://h/mcp?k=\u00e9do-not-show", {}, "%C3%A9do-not-show"),
+        ("http://h/mcp?k=it's-do-not-show", {}, "at http://h/mcp?k=it's-do-not-show"),
+        ("http://h/mcp", {}, "at HTTP://u:do-not-show@other/mcp"),
+        ("http://h/mcp", {}, "at http://u:#do-not-show@other/mcp"),
+    ],
+)
+def test_every_form_of_a_credential_is_hidden(
+    url: str, headers: dict[str, str], echoed: str
+) -> None:
+    text = recorder._hide_credentials(f"refused: {echoed}", HttpTarget(url, headers))
+    assert text.startswith("refused: ")
+    assert "***" in text or "at " in text
+    for hidden in ("do-not-show", "do%2Dnot-show", b64encode(b"do-not-show:").decode()):
+        assert hidden not in text
+
+
+@pytest.mark.parametrize("is_call", [True, False])
+async def test_only_the_status_of_a_request_explains_an_error(is_call: bool) -> None:
+    # A client also answers requests of the server, and a refusal of that does not matter.
+    class Request:
+        method = "POST"
+
+        async def aread(self) -> bytes:
+            request = {"id": 1, "method": "ping"} if is_call else {"id": 1, "result": {}}
+            return json.dumps(request).encode()
+
+    class Response:
+        request = Request()
+        status_code = 403
+
+    errors = _sdk.HttpErrors()
+    await errors._on_request(Request())
+    await errors._on_response(Response())
+    assert errors.status(ValueError("city is required")) == (403 if is_call else None)
+
+
 @pytest.mark.parametrize("transport", ["http", "sse"])
 @pytest.mark.parametrize(
     "value", [f"a\n{TOKEN}", f"{TOKEN}\r\n", f"{TOKEN} ", f"{TOKEN}\0", f"{TOKEN}é"]
@@ -370,6 +422,8 @@ def test_targets_do_not_reveal_credentials() -> None:
 
 def test_targets_do_not_reveal_a_password_with_a_slash() -> None:
     assert str(HttpTarget("https://user:/do-not-show@host/mcp")) == "the given URL"
+    for end in ("#x", "/b?c", "?x"):
+        assert str(HttpTarget(f"https://do-not-show{end}@host/mcp")) == "the given URL"
     assert str(HttpTarget("https://host/@scope/mcp")) == "https://host/…/mcp"
 
 

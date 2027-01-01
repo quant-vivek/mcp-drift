@@ -11,12 +11,14 @@ import errno
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
 import sys
+import threading
 import traceback
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from enum import StrEnum
 from importlib.metadata import version
@@ -55,6 +57,8 @@ from mcp_understudy.recorder import (
 from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
@@ -385,10 +389,8 @@ def mock(
                     f"Serving {_summary(loaded)} over stdio, and waiting for an MCP client to "
                     "write to stdin. Press Ctrl-C to stop."
                 )
-            # The thread that reads stdin cannot be interrupted, so Python would wait for input
-            # before it stops. There is nothing to clean up.
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            asyncio.run(serve_stdio(loaded, strict=strict))
+            with _stopping_at_once():
+                asyncio.run(serve_stdio(loaded, strict=strict))
         else:
             asyncio.run(_check_port(host, port))
             address = f"[{host}]" if ":" in host else host
@@ -396,6 +398,23 @@ def mock(
             asyncio.run(serve_http(loaded, host=host, port=port, strict=strict))
     except (ContractError, MockError) as error:
         _fail(error)
+
+
+@contextmanager
+def _stopping_at_once() -> Iterator[None]:
+    """Let Ctrl-C end the process without Python's help.
+
+    The thread that reads stdin cannot be interrupted, so Python would wait for input first.
+    There is nothing to clean up.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Only the main thread may change this, and only it gets a Ctrl-C.
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 async def _check_port(host: str, port: int) -> None:
@@ -417,8 +436,10 @@ async def _check_port(host: str, port: int) -> None:
 def _parse_target(
     words: list[str], env: list[str], headers: list[str], transport: ClientTransport
 ) -> Target:
-    first = words[0]
-    if first.startswith(("http://", "https://")):
+    first = words[0].strip()
+    if scheme := re.match(r"([a-z][a-z0-9+.-]*)://", first, re.IGNORECASE):
+        if scheme[1].lower() not in ("http", "https"):
+            _fail("only http and https URLs are supported")
         if len(words) > 1:
             # The text itself is not repeated, because it may be a credential.
             raise typer.BadParameter("nothing can follow the URL. Options go before it.")
@@ -434,6 +455,7 @@ def _parse_target(
 
     if headers or transport is not ClientTransport.AUTO:
         raise typer.BadParameter("--header and --transport only apply to a server given as a URL.")
+    first = words[0]
     if len(words) == 1 and shutil.which(first) is None:
         # A whole command line in one argument, as in `mcp-understudy record "python server.py"`.
         try:
@@ -449,8 +471,8 @@ def _warn_about_misplaced_options(context: typer.Context, target: list[str]) -> 
     names = [word.partition("=")[0] for word in target[1:]]
     if misplaced := [name for name in dict.fromkeys(names) if name in options]:
         _say(
-            f"warning: {', '.join(misplaced)} came after the server command, and so went to the "
-            f"server. Options of {context.command.name} go before the server.",
+            f"warning: {', '.join(misplaced)} came after the server command, and was passed on to "
+            f"the server. If you meant {context.command.name}, put it before the server.",
             style="yellow",
         )
 

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 import yaml
 from pydantic import ValidationError
@@ -96,8 +96,7 @@ class HttpTarget:
         Those are the user info, the query, and the path except for the usual endpoint names.
         """
         parts = split_url(self.url)
-        # A slash in a password ends the address early. Its first half then looks like the host.
-        if parts is None or re.search("[^/]@", parts.path):
+        if parts is None or _may_have_credentials_as_host(parts):
             return "the given URL"
         path = re.sub(r"(/(?!(mcp|sse)(/|$))[^/]+)+", "/…", parts.path)
         return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{path}"
@@ -223,37 +222,60 @@ def _explain(error: BaseException, target: Target, http_errors: _sdk.HttpErrors)
 
 def _hide_credentials(text: str, target: HttpTarget) -> str:
     """Cut out what may be a credential, both of the target and in any other URL."""
-    text = re.sub(r"https?://[^\s'\"<>]+", lambda match: _without_credentials(match[0]), text)
     # The longest first, because one can be part of another.
     for value in sorted(_credentials(target), key=lambda item: (-len(item), item)):
         pattern = re.escape(value)
         if len(value) < _MIN_HIDDEN_ANYWHERE:
             pattern = rf"(?<!\w){pattern}(?!\w)"
         text = re.sub(pattern, "***", text)
-    return text
+    return re.sub(r"(?i)https?://[^\s'\"<>]+", lambda match: _without_credentials(match[0]), text)
 
 
 def _credentials(target: HttpTarget) -> set[str]:
     """Everything in a target that may be a credential, in each form that a message can have."""
     found: set[str] = set()
-    for value in target.headers.values():
-        found |= {value, value.partition(" ")[2]}  # Without a scheme such as "Bearer".
+    for name, value in target.headers.items():
+        scheme, _, rest = value.partition(" ")
+        found |= {value, rest}  # Without a scheme such as "Bearer".
+        if scheme.lower() == "basic":
+            found |= _decode_basic(rest)
+        if name.lower() == "cookie":
+            found |= {cookie.partition("=")[2] for cookie in value.split(";")}
     if parts := split_url(target.url):
         user_info = parts.netloc.rpartition("@")[0]
-        found |= {user_info, *user_info.split(":", 1)}
-        found.add(b64encode(unquote(user_info).encode()).decode())  # As in an HTTP header.
+        user, _, password = user_info.partition(":")
+        found |= {user_info, user, password}
+        if user_info:
+            # The HTTP client sends it like this, with a colon even if there is no password.
+            found.add(b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
         for pair in re.split("[&;]", f"{parts.query}&{parts.fragment}"):
-            name, separator, value = pair.partition("=")
-            found.add(value if separator else name)
+            name, _, value = pair.partition("=")
+            found.add(value if value.strip("=") else name)
         # Shorter ones are more likely to be words, like "api" or "weather".
         found |= {part for part in parts.path.split("/") if len(part) >= _MIN_HIDDEN_ANYWHERE}
     found |= {form(value) for value in found for form in (unquote, unquote_plus)}
+    found |= {quote(value, safe=safe) for value in found for safe in ("", "!$&'()*+,;=:@/?")}
     return {value.strip() for value in found} - {""}
+
+
+def _decode_basic(value: str) -> set[str]:
+    try:
+        decoded = b64decode(value).decode()
+    except ValueError:
+        return set()
+    return {decoded, *decoded.split(":", 1)}
 
 
 def _without_credentials(url: str) -> str:
     parts = split_url(url)
-    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}" if parts else "…"
+    if parts is None or _may_have_credentials_as_host(parts):
+        return "…"
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+
+
+def _may_have_credentials_as_host(parts: SplitResult) -> bool:
+    """Whether a ``/``, ``?`` or ``#`` in the user info may have ended the address early."""
+    return bool(re.search("[^/]@", parts.path)) or "@" in parts.query + parts.fragment
 
 
 def split_url(url: str) -> SplitResult | None:

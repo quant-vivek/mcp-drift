@@ -196,12 +196,16 @@ def test_usage_errors_do_not_repeat_credentials(arguments: tuple[str, ...]) -> N
         ("python 'server.py", "quote"),
         ("http://[x/mcp", "the URL is not valid"),
         ("http://host.test:port/mcp", "the URL is not valid"),
+        ("wss://user:do-not-show@host.test/mcp", "only http and https"),
+        (" HTTP://user:do-not-show@127.0.0.1:9/mcp?q=do-not-show", "http://127.0.0.1:9/mcp: "),
     ],
 )
 @pytest.mark.parametrize("command", ["record", "verify"])
 def test_targets_that_make_no_sense(command: str, target: str, message: str) -> None:
     options = ("-c", EXAMPLE) if command == "verify" else ()
-    _assert_one_line_error(run(command, *options, target), message)
+    result = run(command, *options, target)
+    _assert_one_line_error(result, message)
+    assert "do-not-show" not in result.stderr
 
 
 @pytest.mark.parametrize("command", ["mock", "verify"])
@@ -320,7 +324,7 @@ def test_options_after_the_server_command_are_passed_on_with_a_warning(
     assert json.loads(result.stdout)["failed"] is False
     (line,) = (line for line in result.stderr.splitlines() if line.startswith("warning: "))
     assert "--strict, --timeout" in line
-    assert "Options of verify go before the server" in line
+    assert "If you meant verify" in line
     assert "own-option" not in line
     passed_on = (tmp_path / "arguments.txt").read_text()
     assert passed_on == "--strict --timeout=5 --own-option value\n"
@@ -328,7 +332,7 @@ def test_options_after_the_server_command_are_passed_on_with_a_warning(
     result = run("record", sys.executable, script, "--output", "x.json")
     assert result.exit_code == 0, result.output
     assert "warning: --output " in result.stderr
-    assert "Options of record go before the server" in result.stderr
+    assert "If you meant record" in result.stderr
 
     # Neither are options of `verify`, and a quoted command line cannot be misunderstood.
     for target in (
@@ -706,6 +710,34 @@ if sys.platform != "win32":
             process.communicate()
             os.close(keyboard)
             os.close(terminal)
+
+
+def test_mock_leaves_the_interrupt_handler_as_it_was() -> None:
+    script = (
+        "import signal, sys, threading\n"
+        "from mcp_understudy.cli import app\n"
+        "def mock(): app(['mock', sys.argv[1]], standalone_mode=False)\n"
+        "before = signal.getsignal(signal.SIGINT)\n"
+        "mock()\n"
+        "assert signal.getsignal(signal.SIGINT) is before\n"
+    )
+    in_thread = (
+        "import sys, threading\n"
+        "from mcp_understudy.cli import app\n"
+        "codes = []\n"
+        "def mock(): codes.append(app(['mock', sys.argv[1]], standalone_mode=False))\n"
+        "thread = threading.Thread(target=mock)\nthread.start()\nthread.join()\n"
+        "assert codes == [None], codes\n"
+    )
+    for code in (script, in_thread):
+        process = subprocess.run(
+            [sys.executable, "-c", code, str(EXAMPLE)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert (process.returncode, process.stderr) == (0, b"")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such signals")

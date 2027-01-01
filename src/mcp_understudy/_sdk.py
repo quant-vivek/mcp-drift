@@ -7,9 +7,10 @@ and typed as ``Any``, because no single set of annotations describes both versio
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
@@ -126,14 +127,25 @@ class HttpErrors:
         status = self._status if response is None else response.status_code
         return status if status is not None and status >= 400 else None
 
-    # Only messages to the server count. It may refuse the other requests, which are optional.
     async def _on_request(self, request: Any) -> None:
-        if request.method == "POST":
+        if await _expects_answer(request):
             self._status = None
 
     async def _on_response(self, response: Any) -> None:
-        if response.request.method == "POST":
+        if await _expects_answer(response.request):
             self._status = response.status_code
+
+
+async def _expects_answer(request: Any) -> bool:
+    """Whether an HTTP request carries an MCP request.
+
+    The others are notifications, answers to the server and optional streams. If the server
+    refuses one of those, that does not explain why a later request failed.
+    """
+    if request.method != "POST":
+        return False
+    message = json.loads(await request.aread())
+    return "method" in message and "id" in message
 
 
 def says_only_status(error: BaseException) -> bool:
@@ -196,13 +208,13 @@ def stdio_transport(
     return transport
 
 
-def sse_transport(
+@asynccontextmanager
+async def sse_transport(
     url: str, headers: Mapping[str, str], timeout: float, errors: HttpErrors
-) -> Transport:
+) -> AsyncIterator[Any]:
     """Connect to a server that uses the older HTTP+SSE transport."""
     sse: Any = import_module("mcp.client.sse")
     utilities: Any = import_module("mcp.shared._httpx_utils")
-    _hide_unwanted_logs()
 
     def create_client(**options: Any) -> Any:
         return errors.watch(utilities.create_mcp_http_client(**options))
@@ -214,7 +226,9 @@ def sse_transport(
         sse_read_timeout=timeout,
         httpx_client_factory=create_client,
     )
-    return transport
+    with _without_default_logging():
+        async with transport as streams:
+            yield streams
 
 
 @asynccontextmanager
@@ -225,23 +239,31 @@ async def http_transport(
     errors = errors or HttpErrors()
     http: Any = import_module("mcp.client.streamable_http")
     utilities: Any = import_module("mcp.shared._httpx_utils")
-    _hide_unwanted_logs()
-    async with (
-        errors.watch(utilities.create_mcp_http_client(headers=dict(headers))) as client,
-        http.streamable_http_client(url, http_client=client) as streams,
-    ):
-        yield streams[0], streams[1]
+    with _without_default_logging():
+        async with (
+            errors.watch(utilities.create_mcp_http_client(headers=dict(headers))) as client,
+            http.streamable_http_client(url, http_client=client) as streams,
+        ):
+            yield streams[0], streams[1]
 
 
-def _hide_unwanted_logs() -> None:
+@contextmanager
+def _without_default_logging() -> Iterator[None]:
     """Keep the SDK's log off stderr, unless the program has set up logging.
 
     Python prints warnings there that nobody handles. These can be tracebacks with the whole URL
     in them, and so with its credentials. Whatever goes wrong is raised as well.
     """
-    logger = logging.getLogger("mcp.client")
-    if not logger.handlers:
-        logger.addHandler(logging.NullHandler())
+    root = logging.getLogger()
+    if root.handlers:
+        yield
+        return
+    handler = logging.NullHandler()
+    root.addHandler(handler)
+    try:
+        yield
+    finally:
+        root.removeHandler(handler)
 
 
 @asynccontextmanager
