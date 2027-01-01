@@ -333,6 +333,12 @@ def mapping(node: JsonObject, keyword: str) -> JsonObject:
     return value if isinstance(value, dict) else {}
 
 
+def has_default(schema: JsonObject, name: str) -> bool:
+    """Whether an object schema gives a default for one of its properties."""
+    declared = mapping(schema, "properties").get(name)
+    return isinstance(declared, dict) and "default" in declared
+
+
 def string_list(node: JsonObject, keyword: str) -> list[str]:
     value = node.get(keyword)
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []

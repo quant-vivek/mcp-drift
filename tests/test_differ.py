@@ -25,6 +25,7 @@ from helpers import (
 from mcp_understudy import ChangeKind, Contract, Severity, description_drift, diff_contracts
 
 BREAKING, WARNING, INFO = Severity.BREAKING, Severity.WARNING, Severity.INFO
+DEFAULTED = {"type": "string", "default": "a"}
 
 
 def test_no_changes() -> None:
@@ -111,6 +112,13 @@ def test_server_changes() -> None:
         (obj(x=STRING), obj(), BREAKING, "parameter removed"),
         (obj(x=STRING), obj("x", x=STRING), BREAKING, "parameter is now required"),
         (obj("x", x=STRING), obj(x=STRING), WARNING, "parameter is no longer required"),
+        (obj(), obj("x", x=DEFAULTED), WARNING, "required parameter added, with a default"),
+        (
+            obj(x=DEFAULTED),
+            obj("x", x=DEFAULTED),
+            WARNING,
+            "parameter is now required, with a default",
+        ),
     ],
 )
 def test_input_parameters(
@@ -118,6 +126,23 @@ def test_input_parameters(
 ) -> None:
     change = only(diff_tools(tool(inputSchema=before), tool(inputSchema=after)))
     assert (change.severity, change.path, change.message) == (severity, "inputSchema.x", message)
+
+
+def test_required_parameter_that_loses_its_default() -> None:
+    # Otherwise a parameter could become truly required in two steps, each only a warning.
+    report = diff_tools(
+        tool(inputSchema=obj("x", x=DEFAULTED)), tool(inputSchema=obj("x", x=STRING))
+    )
+    assert [(change.severity, change.message) for change in report.changes] == [
+        (BREAKING, "required parameter no longer has a default"),
+        (WARNING, "default removed"),
+    ]
+
+
+def test_default_does_not_excuse_a_missing_output_field() -> None:
+    before, after = obj("x", x=DEFAULTED), obj(x=DEFAULTED)
+    change = only(diff_tools(tool(outputSchema=before), tool(outputSchema=after)))
+    assert (change.severity, change.message) == (BREAKING, "field is no longer required")
 
 
 @pytest.mark.parametrize(
