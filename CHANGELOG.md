@@ -13,7 +13,8 @@ earlier versions still work.
 ### Added
 
 - The mock logs to stderr when a call with `delaySeconds` starts to wait, and when it is answered or
-  cancelled. So a test can show that a late reply was really sent.
+  cancelled. So a test can show that a late reply was really sent. Each line has the id of the
+  request, which tells calls with the same arguments apart.
 
 ## [0.2.5] - 2027-01-01
 

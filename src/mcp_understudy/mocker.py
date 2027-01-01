@@ -279,13 +279,15 @@ class _MockTool:
 async def _wait(call: ToolCall, delay: float) -> None:
     """Hold back the answer to a call, and log it, so that a test can show what happened when."""
     arguments = json.dumps(call.arguments, ensure_ascii=False)
-    logger.info("tool %s: waiting %gs before answering %s", call.tool, delay, arguments)
+    # The id tells calls with the same arguments apart.
+    request = f"tool {call.tool}, request {json.dumps(_sdk.request_id.get())}"
+    logger.info("%s: waiting %gs before answering %s", request, delay, arguments)
     try:
         await anyio.sleep(delay)
     except anyio.get_cancelled_exc_class():
-        logger.info("tool %s: not answering %s, cancelled or disconnected", call.tool, arguments)
+        logger.info("%s: not answering %s, cancelled or disconnected", request, arguments)
         raise
-    logger.info("tool %s: answering %s after %gs", call.tool, arguments, delay)
+    logger.info("%s: answering %s after %gs", request, arguments, delay)
 
 
 def _never_recorded(subject: str) -> Exception:
