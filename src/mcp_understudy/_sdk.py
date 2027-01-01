@@ -194,6 +194,8 @@ class ServerOutput:
     has_more_stray: bool = field(default=False, init=False)
     log: list[str] = field(default_factory=list, init=False)
     """The last lines on stderr that the user has not seen yet, once the server has gone."""
+    has_answered: bool = field(default=False, init=False)
+    """Whether the server has answered any request, if only with an error."""
 
     def add_stray(self, error: Exception) -> None:
         """Take the line out of the error that the SDK made of it."""
@@ -328,10 +330,15 @@ async def stdio_transport(
         TemporaryDirectory(prefix="mcp-understudy-", ignore_cleanup_errors=True) as folder,
         closing(_ServerLog(folder)) as log,
     ):
+
+        def on_answer() -> None:
+            output.has_answered = True
+            log.on_answer()
+
         transport = stdio.stdio_client(parameters, errlog=log.file)
         try:
             async with (
-                _relay(transport, output.add_stray, log.on_answer) as streams,
+                _relay(transport, output.add_stray, on_answer) as streams,
                 anyio.create_task_group() as tasks,
             ):
                 tasks.start_soon(log.pass_on_while_waiting)
